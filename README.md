@@ -34,19 +34,19 @@
 
 ## 🧭 專案願景：為什麼 `The Seed` 誕生？
 
-多數大型虛擬世界企劃往往在兩個痛點中夭折：要麼每個團隊都重造一次輪子（重寫戰鬥數值、3D 載入器、地圖與任務格式），要麼核心引擎與特定題材版權混雜而無法安心長期演進。
+大型虛擬世界計畫常卡在兩件事：每個團隊都得重造同一套輪子（戰鬥數值、3D 載入器、地圖與任務格式），或者核心引擎和特定題材的版權綁在一起，難以長期維護。
 
-**`The Seed`** 採用嚴格的 **「純淨核心引擎 × 獨立世界包（World-Packs）」雙層解耦架構**：
+**`The Seed`** 把這件事拆成兩層：**核心引擎** 與 **獨立世界包（World-Packs）**：
 
-1. **核心本體 100% 零版權風險**：本倉庫僅包含純原創的底層世界內核規範、數學公式、跨世界角色轉換協議、Web3D PBR 執行時與 10 套標準開創模板，**不含任何第三方受保護商標或特定作品專有名詞**。
-2. **Fork 即開創你的世界**：開發者只需 Fork 本倉庫或引用 `world-pack.yaml` 契約，即可在 5 分鐘內啟動自己的百層爬塔 RPG、修仙界、星際戰場或沉浸式社交空間。
-3. **世界彼此互聯（Seed Nexus）**：只要兩座獨立世界都遵守 `Seed Nexus` 轉換協議，玩家的等級、技能熟練度與跨世界聲望就能透過標準 JSON 檔案平滑遷移，真正實現開放元宇宙互聯網。
+1. **核心本體零版權風險**：本倉庫只放原創的內核規範、數學公式、跨世界轉換協議、Web3D PBR 執行時與 11 套標準模板，**不含任何第三方商標或特定作品專有名詞**。
+2. **Fork 就能開始**：Fork 本倉庫，或在自己的專案引用 `world-pack.yaml`，就能做出百層爬塔 RPG、修仙界、星際戰場或社交空間。
+3. **世界彼此互聯（Seed Nexus）**：兩座世界都遵守 `Seed Nexus` 協議時，玩家的等級、技能熟練度與聲望可以透過標準 JSON 檔互相轉移。
 
 ---
 
 ## 🧩 七大核心模組詳細分工（Division of Labor）
 
-不論你是後端架構師、3D 著色器工程師、數值策劃、世界觀編劇、AI 工具作者或在地化譯者，都能直接認領對應模組：
+不管你是後端、3D 著色器、數值、世界觀、AI 工具還是翻譯，都能認領對應的模組：
 
 | 模組領域 | 對應目錄 / 核心文件 | 負責範疇 | 歡迎認領角色 |
 | :--- | :--- | :--- | :--- |
@@ -54,7 +54,7 @@
 | **2. 跨世界轉換網（Seed Nexus）** | [`nexus/`](./nexus/) · [`scripts/nexus_convert.py`](./scripts/nexus_convert.py) | 跨世界角色化身轉換協議、熟練度權重映射、跨題材裝備安全封存與轉換 CLI | 協議設計者、Python/Rust 開發者 |
 | **3. 通用核心數值與系統** | [`systems/`](./systems/) · [`progression-curve.yaml`](./systems/progression-curve.yaml) | Lv.1–100 成長公式、預判動作戰鬥幀數、彈反與 Switch 輪換、多血條首領、公會與反通膨經濟 | 數值策劃、戰鬥系統設計師 |
 | **4. Web3D 視覺執行時** | [`engine/web3d/`](./engine/web3d/) | 自動人形綁骨載入器、世界空間 PBR 風化反重複 Shader、光學粒子與多邊形消散特效 | Three.js / WebGPU / GLSL 工程師 |
-| **5. 10 套即插即用開創模板** | [`templates/`](./templates/) | `world-pack`、區域、環境、首領、技能、道具、任務、NPC 人格、公會、空間聲景完整範本 | 世界觀設計師、文檔架構師 |
+| **5. 11 套即插即用開創模板** | [`templates/`](./templates/) | `world-pack`、區域、環境、首領、技能、道具、任務、NPC 人格、公會、空間聲景完整範本 | 世界觀設計師、文檔架構師 |
 | **6. 自動化校驗與榮譽工具** | [`scripts/`](./scripts/) · [`.github/workflows/`](./.github/workflows/validate.yml) | 世界包 Schema 自動驗證器、單元測試、Seed Nexus 建築師 SVG 通行證生成器 | DevOps、自動化腳本開發者 |
 | **7. 開放治理與外部生態世界** | [`GOVERNANCE.md`](./GOVERNANCE.md) · [`rfcs/`](./rfcs/) · [`ECOSYSTEM.md`](./ECOSYSTEM.md) | 開放 RFC 提案評審、社群路線圖修訂、認證獨立外部世界包（World-Packs）登錄 | 社群維護者、世界創始人 |
 
@@ -62,7 +62,7 @@
 
 ## 📚 六大核心設計與工程聖經（Core Bibles）
 
-開始動手前，建議花 3 分鐘瀏覽這六份讓所有人類與 AI 協作者完全對齊的最高基準：
+動手前花 3 分鐘看過這六份，人類和 AI 協作者就有一樣的基準：
 
 | 聖經文件 | 核心內容 | 適用對象 |
 | :--- | :--- | :--- |
@@ -77,14 +77,14 @@
 
 ## 🏛️ 開放治理與四種參與方式（Open Governance）
 
-`The Seed` 屬於整個開源社群——**沒有單人獨裁，路線圖與規格對所有人開放**：
+`The Seed` 是整個開源社群的：路線圖與規格對所有人開放，沒有單人獨裁。
 
-1. **直接修訂路線圖或發起 RFC**：有更好的架構點子？複製 [`rfcs/0000-template.md`](./rfcs/0000-template.md) 提出你的設計提案，或直接發 PR 補充 [`ROADMAP.md`](./ROADMAP.md)。
-2. **強化核心引擎與 Web3D 模組**：優化 `engine/web3d/` 的 PBR 材質、WebGPU 支援、物理引擎對接或 `scripts/nexus_convert.py` 轉換演算法。
-3. **完善 `systems/` 與 `templates/`**：補充新的動作流派、生活技能經濟模型、音訊空間規格或多語言在地化。
-4. **孵化你自己的 World-Pack**：建立你的獨立世界倉庫，放上通過驗證的 `world-pack.yaml`，發 PR 登錄至 [`ECOSYSTEM.md`](./ECOSYSTEM.md) 成為官方認證世界創始人！
+1. **修路線圖或提 RFC**：有更好的想法？複製 [`rfcs/0000-template.md`](./rfcs/0000-template.md) 提設計案，或直接 PR 補 [`ROADMAP.md`](./ROADMAP.md)。
+2. **強化核心引擎與 Web3D**：改 `engine/web3d/` 的 PBR 材質、WebGPU 支援、物理引擎對接，或 `scripts/nexus_convert.py` 的轉換演算法。
+3. **完善 `systems/` 與 `templates/`**：補新的動作流派、生活技能經濟模型、空間音訊規格或多語言本地化。
+4. **孵化你自己的 World-Pack**：建一個獨立世界倉庫，放上驗證通過的 `world-pack.yaml`，PR 登錄到 [`ECOSYSTEM.md`](./ECOSYSTEM.md) 成為官方認證世界創始人！
 
-詳細提交流程、本地驗證指令與 PR 標準請見 **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** 與 **[`GOVERNANCE.md`](./GOVERNANCE.md)**。
+詳細提交流程、本地驗證指令與 PR 標準在 **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** 與 **[`GOVERNANCE.md`](./GOVERNANCE.md)**。
 
 ---
 
@@ -118,7 +118,17 @@ the-seed/
 │   ├── KERNEL_SPEC.md
 │   ├── sensory-bus.schema.yaml
 │   ├── combat-physics.schema.yaml
-│   └── world-pack.schema.yaml
+│   ├── world-pack.schema.yaml
+│   ├── runtime/                              # 舊入口（seed_runtime.py、boundary_probe.py）與 mistweir 範例世界包
+│   └── skills/the-seed-kernel/               # 核心層的 AI 代理技能：SKILL.md＋references/（世界包、驗證、遊玩、MCP、伺服器、SDK 規則；其他層之後各自補上）
+│
+├── sdk/python/                               # Python SDK（theseed 命名空間，11 個套件，Python 3.11+）
+│   ├── theseed-core / theseed-fs / theseed-pack / theseed-world
+│   ├── theseed-llm / theseed-memory / theseed-session / theseed-probe
+│   ├── theseed-nexus / theseed-mcp
+│   └── the-seed/                             # theseed.cli：seed、seed-mcp
+│
+├── server/                                   # seed-server：MCP over HTTP＋Docker 映像與啟動腳本
 │
 ├── nexus/                                    # Seed Nexus 跨世界化身轉換協議
 │   ├── NEXUS_PROTOCOL.md
@@ -141,7 +151,7 @@ the-seed/
 │   ├── pbr-weathering.js                     # 世界空間反重複 PBR 風化與接觸陰影 Shader
 │   └── optical-vfx.js                        # 劍技光軌、彈反火星與多邊形消散特效
 │
-├── templates/                                # 10 套即插即用世界開創標準模板（CC BY-SA 4.0）
+├── templates/                                # 11 套即插即用世界開創標準模板（CC BY-SA 4.0）
 │   ├── world-pack.yaml                       # 世界包根設定清單
 │   ├── zone-README.md                        # 區域 / 樓層總覽模板
 │   ├── environment.yaml                      # 光照、HDRI、氣候與地形設定
@@ -150,6 +160,7 @@ the-seed/
 │   ├── item.md                               # 武器 / 防具 / 道具設定模板
 │   ├── quest.md                              # 多結局任務與世界旗標模板
 │   ├── npc-persona.md                        # 深度人格 NPC 檔案模板
+│   ├── persona.md                            # 敘事層人格檔案模板
 │   ├── guild.md                              # 公會與社群勢力模板
 │   └── audio.md                              # 互動配樂與空間聲景模板
 │
@@ -159,9 +170,14 @@ the-seed/
 ├── scripts/                                  # 零依賴驗證、轉換與榮譽自動化腳本
 │   ├── validate_world.py                     # 核心完整度與世界包校驗器
 │   ├── nexus_convert.py                      # Seed Nexus 跨世界化身轉換 CLI + 單元測試
-│   └── generate_nexus_card.py                # 建築師動態 SVG 通行證生成器
+│   ├── generate_nexus_card.py                # 建築師動態 SVG 通行證生成器
+│   └── seed_mcp.py                           # MCP stdio 伺服器（seed-mcp 的舊入口）
+│
+├── seed/profiles/                            # 轉換設定檔（social_crafting_v1）
+├── tests/                                    # golden 回合、compat 相容與 fixtures
 │
 └── docs/                                     # 榮譽規範、名冊資料與動態 SVG 卡片
+    ├── MCP.md
     ├── REWARDS.md
     ├── builders.json
     └── cards/waterdolphinkiller.svg
@@ -177,7 +193,7 @@ the-seed/
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
-# 1. 驗證核心結構、系統規範與 10 套模板完整度
+# 1. 驗證核心結構、系統規範與 11 套模板完整度
 python scripts/validate_world.py
 
 # 2. 執行 Seed Nexus 跨世界角色轉換自檢測試
@@ -197,6 +213,19 @@ python scripts/generate_nexus_card.py
 3. 使用 `templates/` 底下的區域、首領、技能與 NPC 模板開始創作，或直接引入 `engine/web3d/` 在瀏覽器內即時渲染 3D 場景。
 4. 發一個 PR 將你的世界登記進 [`ECOSYSTEM.md`](./ECOSYSTEM.md)，即可加入 `Seed Nexus` 互聯網並獲得 **世界孵化者（WORLD_FOUNDER）** SVG 通行證！
 
+### 方式 C：Python SDK 與 MCP 伺服器
+
+```bash
+sdk/python/dev-install.sh                     # 以 editable 安裝 11 個套件（Windows：sdk\python\dev-install.ps1）
+
+seed validate kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir
+seed audit kernel/runtime/examples/mistweir --strict
+seed play <zone> --pack-root <pack> --base-url <url> --model <name>   # 金鑰只從 SEED_LLM_API_KEY 讀
+seed-mcp --root kernel/runtime/examples/mistweir
+```
+
+Docker 伺服器：`server/run_linux.sh <packs> <config> <data>`；細節看 [`server/README.md`](./server/README.md)。
+
 ---
 
 ## 🌍 生態世界名錄（Powered by The Seed）
@@ -206,12 +235,13 @@ python scripts/generate_nexus_card.py
 | 編號 | 外部社群世界倉庫 | 類型 | 狀態 |
 | :--- | :--- | :--- | :--- |
 | **World-Pack #001** | [`waterdolphinkiller/sao-100-floors`](https://github.com/waterdolphinkiller/sao-100-floors) | 非商業同人百層浮游城動作 RPG 共創世界（已點亮 28+ 層，含瀏覽器 3D 實機 Demo） | 🟢 活躍運行中 |
-| **World-Pack #002+** | *等待你的世界加入！* | 奇幻 / 科幻 / 修仙 / 原創冒險世界 | 🌱 歡迎發 PR 登記至 [`ECOSYSTEM.md`](./ECOSYSTEM.md) |
+| **World-Pack #002** | [`kttcat/ProjectGO`](https://github.com/kttcat/ProjectGO)（Townplace） | 都市奇幻（Urban Fantasy）群島・社交製作聚落 | 🟢 活躍運行中 |
+| **World-Pack #003+** | *等待你的世界加入！* | 奇幻 / 科幻 / 修仙 / 原創冒險世界 | 🌱 歡迎發 PR 登記至 [`ECOSYSTEM.md`](./ECOSYSTEM.md) |
 
 ---
 
 ## ⚖️ 雙重開源授權與純淨版權聲明（Dual License & Clean IP）
 
 - **引擎代碼、協議、Schema 與自動化腳本**（`kernel/`、`nexus/`、`engine/`、`scripts/`）：採用 **[MIT License](./LICENSE)**，免費商用與非商用皆可自由使用、修改與二次分發。
-- **系統設計文檔與 10 套標準開創模板**（`systems/`、`templates/`、`docs/`）：採用 **CC BY-SA 4.0** 授權，鼓勵社群持續演化並共享改良成果。
+- **系統設計文檔與 11 套標準開創模板**（`systems/`、`templates/`、`docs/`）：採用 **CC BY-SA 4.0** 授權，鼓勵社群持續演化並共享改良成果。
 - **嚴格 IP 防火牆**：`The Seed` 本身是 100% 原創、無任何第三方註冊商標的通用虛擬世界引擎；所有衍生或同人題材世界包均存放於外部獨立倉庫，並由各世界維護者自行承擔其內容合規責任。

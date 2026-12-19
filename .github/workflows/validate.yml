@@ -2,11 +2,16 @@ name: Validate The Seed Core
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  validate:
+  specs:
+    name: Specs, passport cards and web3d syntax
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,14 +26,135 @@ jobs:
           python scripts/generate_nexus_card.py
           python scripts/validate_world.py
           python scripts/nexus_convert.py --test
-      - name: Kernel runtime tests & example world-pack audit
-        run: |
-          python -m pip install "pyyaml==6.0.4"
-          python kernel/runtime/test_seed_runtime.py
-          python kernel/runtime/seed_runtime.py --audit kernel/runtime/examples/mistweir --strict
       - name: Syntax Check Web3D Engine Modules
         run: |
           node --check engine/web3d/glb-rig-loader.js
           node --check engine/web3d/pbr-weathering.js
           node --check engine/web3d/optical-vfx.js
           node --check engine/web3d/dive-login.js
+
+  tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.x"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: PyYAML
+        run: python -m pip install "pyyaml==6.0.4"
+      - name: Kernel runtime, boundary probe and MCP tests
+        run: |
+          python kernel/runtime/test_seed_runtime.py
+          python kernel/runtime/test_boundary_probe.py
+          python scripts/test_seed_mcp.py
+      - name: Example world-pack audit (strict)
+        run: python kernel/runtime/seed_runtime.py --audit kernel/runtime/examples/mistweir --strict
+      - name: SDK package graph and SDK tests
+        run: |
+          for test in sdk/python/tests/test_*.py; do
+            echo "== $test"
+            python "$test"
+          done
+      - name: Server tests and the run scripts (against a stand-in docker)
+        run: |
+          python server/seed-server/tests/test_server.py
+          python server/tests/test_run_scripts.py
+      - name: Golden turns
+        run: python tests/golden/run_golden.py
+      - name: The legacy command line against main
+        run: python tests/compat/run_compat.py
+      # The steps above import the SDK from the checkout's sources. These install it, as a user would, into a fresh
+      # environment and run what was installed from outside the checkout.
+      - name: The installed SDK, run from outside the checkout (dev-install.sh)
+        if: runner.os != 'Windows'
+        run: |
+          python -m venv "$RUNNER_TEMP/seed-venv"
+          PYTHON="$RUNNER_TEMP/seed-venv/bin/python" sdk/python/dev-install.sh --quiet
+          bin="$RUNNER_TEMP/seed-venv/bin"
+          pack="$GITHUB_WORKSPACE/kernel/runtime/examples/mistweir"
+          cd "$RUNNER_TEMP"
+          "$bin/seed" --help > /dev/null
+          "$bin/seed" validate "$pack/zones/zone-001" --pack-root "$pack"
+          "$bin/seed" audit "$pack" --strict
+          "$bin/seed-mcp" --help > /dev/null
+          "$bin/python" "$GITHUB_WORKSPACE/sdk/python/tests/seed_mcp_session.py" "$bin/seed-mcp" --root "$pack" --checkout "$GITHUB_WORKSPACE"
+      - name: The installed SDK, run from outside the checkout (dev-install.ps1, Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # A native command's exit code says whether it worked (Windows PowerShell does not stop on one that fails).
+          function Invoke-Checked {
+              $command = $args[0]
+              $rest = @($args | Select-Object -Skip 1)       # an array even for one argument (a string would splat by letter)
+              & $command @rest
+              if ($LASTEXITCODE -ne 0) { throw "$command exited with $LASTEXITCODE" }
+          }
+          Invoke-Checked python -m venv "$env:RUNNER_TEMP\seed-venv"
+          $env:PYTHON = "$env:RUNNER_TEMP\seed-venv\Scripts\python.exe"
+          Invoke-Checked powershell -NoProfile -ExecutionPolicy Bypass -File sdk\python\dev-install.ps1 --quiet
+          $bin = "$env:RUNNER_TEMP\seed-venv\Scripts"
+          $pack = "$env:GITHUB_WORKSPACE\kernel\runtime\examples\mistweir"
+          Set-Location $env:RUNNER_TEMP
+          Invoke-Checked "$bin\seed.exe" --help | Out-Null
+          Invoke-Checked "$bin\seed.exe" validate "$pack\zones\zone-001" --pack-root $pack
+          Invoke-Checked "$bin\seed.exe" audit $pack --strict
+          Invoke-Checked "$bin\seed-mcp.exe" --help | Out-Null
+          Invoke-Checked "$bin\python.exe" "$env:GITHUB_WORKSPACE\sdk\python\tests\seed_mcp_session.py" "$bin\seed-mcp.exe" --root $pack --checkout $env:GITHUB_WORKSPACE
+      - name: Install check (editable and wheel installs, each in a fresh environment)
+        if: runner.os == 'Linux'
+        run: sdk/python/check_install.sh python
+
+  docker:
+    name: Server image (build, health, MCP over HTTP)
+    runs-on: ubuntu-latest
+    env:
+      SEED_IMAGE: the-seed/seed-server:ci
+      SEED_PORT: "8765"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -f server/Dockerfile -t "$SEED_IMAGE" .
+      - name: A missing mount source starts nothing
+        run: |
+          mkdir -p "$RUNNER_TEMP/seed/config" "$RUNNER_TEMP/seed/data"
+          if server/run_linux.sh "$RUNNER_TEMP/seed/no-packs" "$RUNNER_TEMP/seed/config" "$RUNNER_TEMP/seed/data"; then
+            echo "run_linux.sh started without its packs"; exit 1
+          fi
+          test -z "$(docker ps -aq)"
+      - name: A data directory others can read starts nothing
+        run: |
+          chmod 755 "$RUNNER_TEMP/seed/data"
+          if server/run_linux.sh "$PWD/kernel/runtime/examples/mistweir" "$RUNNER_TEMP/seed/config" "$RUNNER_TEMP/seed/data"; then
+            echo "run_linux.sh started with a data directory others can read"; exit 1
+          fi
+          test -z "$(docker ps -aq)"
+      - name: Start it, the data directory made yours alone, and wait for the health check
+        run: |
+          server/run_linux.sh --protect-data "$PWD/kernel/runtime/examples/mistweir" "$RUNNER_TEMP/seed/config" "$RUNNER_TEMP/seed/data"
+          test "$(stat -c %a "$RUNNER_TEMP/seed/data")" = 700
+      - name: Health and one MCP session over HTTP with the token
+        run: python3 server/check_server.py --port "$SEED_PORT" --token-file "$RUNNER_TEMP/seed/data/secrets/token"
+      - name: Logs
+        if: always()
+        env:
+          SEED_PACKS: ${{ github.workspace }}/kernel/runtime/examples/mistweir
+        run: |
+          export SEED_CONFIG="$RUNNER_TEMP/seed/config" SEED_DATA="$RUNNER_TEMP/seed/data"
+          docker compose -f server/compose.yaml --env-file server/compose.env logs || true
+      - name: Stop, with the mount directories gone
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/seed"
+          server/run_linux.sh down
+          test -z "$(docker ps -aq --filter label=com.docker.compose.project=the-seed)"

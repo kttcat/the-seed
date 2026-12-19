@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "the-seed"
+version = "0.1.0"
+description = "The Seed SDK, all of it, and its command line (seed, seed-mcp)"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "theseed-core==0.1.0",
+    "theseed-fs==0.1.0",
+    "theseed-pack==0.1.0",
+    "theseed-world==0.1.0",
+    "theseed-llm==0.1.0",
+    "theseed-memory==0.1.0",
+    "theseed-session==0.1.0",
+    "theseed-probe==0.1.0",
+    "theseed-nexus==0.1.0",
+    "theseed-mcp==0.1.0",
+]
+
+[project.scripts]
+seed = "theseed.cli:main"
+seed-mcp = "theseed.cli:mcp_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["theseed.cli", "theseed.cli.*"]

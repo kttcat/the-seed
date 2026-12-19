@@ -1,0 +1,1943 @@
+#!/usr/bin/env python3
+"""The server's run scripts against a stand-in `docker` (no Docker, no network): what they check before anything starts,
+which docker calls they make and with what, their exit codes and what they print.
+
+    python server/tests/test_run_scripts.py
+
+The stand-in answers the way docker does, stderr included: a missing image is an error message and exit code 1, and
+`docker build` and `docker compose` write their progress to stderr, blank lines among it, and exit 0. A script that
+takes stderr for failure is caught that way, as Windows PowerShell 5.1 does under $ErrorActionPreference = "Stop" once
+its output is redirected (as here), and so is one that prints an error record by its type name (what 5.1 gives for a
+blank stderr line: System.Management.Automation.RemoteException), which no script's output may ever contain. On
+Windows run_windows.ps1 runs under powershell.exe (Windows PowerShell 5.1) and under pwsh when it is installed; on Linux
+and macOS run_linux.sh and run_mac.sh run under sh, each where its hash tool is found.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+SERVER = Path(__file__).resolve().parents[1]
+COMPOSE = SERVER / "compose.yaml"
+ENV_FILE = SERVER / "compose.env"
+BUNDLE = ("run_linux.sh", "run_mac.sh", "run_windows.ps1", "compose.yaml", "compose.env", "Dockerfile")
+WINDOWS = os.name == "nt"
+TOKEN = b"stand-in-token-6f1e2d-0123456789abcdefghijk"      # a token as the server makes one: 43 characters
+STANDIN = r'''
+import json, os, sys
+from pathlib import Path
+
+state = Path(os.environ["SEED_STANDIN"])
+plan = json.loads((state / "plan.json").read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+# compose's own options come before its command; like compose, without --env-file the .env beside the (first) compose
+# file is read, and a variable of the environment wins over one of the file
+options, rest = {}, argv[1:] if argv[:1] == ["compose"] else []
+while len(rest) > 1 and rest[0] in ("-f", "--file", "--env-file", "-p", "--project-name", "--project-directory"):
+    options.setdefault(rest[0], rest[1])
+    rest = rest[2:]
+effective, env_file = dict(os.environ), None
+if argv[:1] == ["compose"]:
+    env_file = options.get("--env-file") or os.path.join(os.path.dirname(options.get("-f", "")) or ".", ".env")
+    if os.path.isfile(env_file):
+        for line in open(env_file, encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                effective.setdefault(key.strip(), value.strip())
+    else:
+        env_file = None
+seen = {k: effective.get(k) for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA", "SEED_IMAGE", "SEED_PORT", "SEED_UID",
+                                      "SEED_GID", "COMPOSE_PROJECT_NAME")}
+with open(state / "calls.jsonl", "a", encoding="utf-8") as log:
+    log.write(json.dumps({"argv": argv, "env": seen, "env_file": env_file, "command": rest[:1]}) + "\n")
+
+
+def answer(code, out=(), err=()):
+    for line in out:
+        print(line)
+    sys.stdout.flush()
+    for line in err:
+        print(line, file=sys.stderr)
+    sys.stderr.flush()
+    sys.exit(code)
+
+
+def act(kind, *paths):
+    # one step of what the container may do below the data directory once the token is there (it writes there)
+    if kind == "remove":
+        if os.path.islink(paths[0]) or os.path.isfile(paths[0]):
+            os.unlink(paths[0])
+        else:
+            import shutil
+            shutil.rmtree(paths[0])
+    elif kind == "write":
+        Path(paths[0]).write_bytes(TOKEN)
+    elif kind == "mkdir":
+        os.mkdir(paths[0])
+    elif kind == "fifo":
+        os.mkfifo(paths[0])
+    elif kind == "link":
+        os.symlink(paths[0], paths[1], target_is_directory=os.path.isdir(paths[0]))
+    elif kind == "junction":
+        import _winapi
+        _winapi.CreateJunction(paths[0], paths[1])
+
+
+if argv[:2] == ["image", "inspect"]:
+    if plan.get("image") == "present":
+        answer(0, out=["[{}]"])
+    answer(1, out=["[]"], err=["Error response from daemon: No such image: " + argv[-1]])
+if argv[:1] == ["build"]:
+    answer(plan.get("build", 0), err=['#0 building with "default" instance using docker driver', "",
+                                      "#1 [internal] load build definition from Dockerfile", "#1 DONE 0.0s", ""])
+if argv[:1] == ["compose"] and "-f" in options and rest:
+    unset = [k for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA") if not effective.get(k)]
+    if unset:
+        answer(1, err=["error while interpolating services.seed-server.volumes.[]: required variable "
+                       + unset[0] + " is missing a value"])
+    if rest[0] == "up":
+        if plan.get("up", 0) == 0 and plan.get("token"):
+            Path(plan["token"]).parent.mkdir(parents=True, exist_ok=True)
+            held = plan.get("token_bytes")          # what the token file holds, as Latin-1 text; the token by default
+            Path(plan["token"]).write_bytes(held.encode("latin-1") if held is not None else TOKEN)
+            for step in plan.get("then", []):
+                act(*step)
+        answer(plan.get("up", 0), err=["", " Network the-seed_default  Created", "",
+                                       " Container the-seed-seed-server-1  Started"])
+    if rest[0] == "ps":
+        answer(0, out=["0123456789ab"])
+    if rest[0] == "down":
+        answer(plan.get("down", 0), err=[" Container the-seed-seed-server-1  Removed", "",
+                                         " Network the-seed_default  Removed"])
+if argv[:2] == ["inspect", "--format"]:
+    answer(0, out=[plan.get("health", "healthy")])
+answer(99, err=["stand-in docker: unexpected call " + " ".join(argv)])
+'''.replace("TOKEN)", repr(TOKEN) + ")")
+
+
+ACL_STANDIN = r'''
+import json, os, subprocess, sys
+# stand-ins for macOS's `ls -e` and `chmod -N` where the real ones have no such option: the access control list of each
+# path is what the state file gives it
+command, real, state, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+acls = json.loads(open(state, encoding="utf-8").read())
+paths = [a for a in args if not a.startswith("-")]
+if command == "chmod" and args[:1] == ["-N"]:
+    for path in paths:
+        acls.pop(os.path.realpath(path), None)
+    open(state, "w", encoding="utf-8").write(json.dumps(acls))
+    sys.exit(0)
+if command == "ls" and any(a.startswith("-") and "e" in a for a in args):
+    args = [a.replace("e", "") if a.startswith("-") else a for a in args]
+    done = subprocess.run([real, *args], capture_output=True)
+    sys.stdout.buffer.write(done.stdout)
+    for path in paths:
+        for entry in acls.get(os.path.realpath(path), []):
+            print(entry)
+    sys.exit(done.returncode)
+os.execv(real, [real, *args])
+'''
+
+
+def calls_of(state: Path) -> list[dict]:
+    log = state / "calls.jsonl"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+class ScriptCase(unittest.TestCase):
+    """A temporary directory with packs/, config/ and data/ (data yours alone), and a stand-in docker first on PATH."""
+
+    server = SERVER                 # where the scripts run from (a copy of the bundle, for a test that plants a file)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="seed-run-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))     # its final path: what the scripts resolve every mount to
+        self.dirs = {name: self.root / name for name in ("packs", "config", "data")}
+        for path in self.dirs.values():
+            path.mkdir()
+        self.state = self.root / "stand-in"
+        self.state.mkdir()
+        (self.state / "standin.py").write_text(STANDIN, encoding="utf-8")
+        if WINDOWS:
+            (self.state / "docker.cmd").write_text(f'@"{sys.executable}" -B "{self.state / "standin.py"}" %*\r\n'
+                                                   "@exit /b %ERRORLEVEL%\r\n", encoding="ascii")
+        else:
+            launcher = self.state / "docker"
+            launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{self.state / "standin.py"}" "$@"\n',
+                                encoding="utf-8")
+            launcher.chmod(0o755)
+        self.protect_baseline()
+
+    def protect_baseline(self):
+        """Make data/ yours alone, whatever the temporary directory inherited."""
+
+    def plan(self, **plan):
+        plan.setdefault("token", str(self.dirs["data"] / "secrets" / "token"))
+        (self.state / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+
+    def environment(self, extra: dict | None = None) -> dict:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("SEED_")}
+        env["PATH"] = str(self.state) + os.pathsep + env.get("PATH", "")
+        env["SEED_STANDIN"] = str(self.state)
+        env.update(extra or {})
+        return env
+
+    def command(self, args: list[str]) -> list[str]:
+        raise NotImplementedError
+
+    def run_script(self, args: list[str], extra: dict | None = None, command: list[str] | None = None,
+                   cwd: Path | None = None, timeout: float = 300, **plan) -> tuple[int, str, str, list[dict]]:
+        self.plan(**plan)
+        log = self.state / "calls.jsonl"
+        if log.exists():
+            log.unlink()
+        done = subprocess.run(command or self.command(args), capture_output=True, timeout=timeout,
+                              env=self.environment(extra), cwd=str(cwd or self.root))
+        decode = (lambda b: b.decode("utf-8", "replace")) if not WINDOWS else (lambda b: b.decode("mbcs", "replace"))
+        out, err = decode(done.stdout), decode(done.stderr)
+        self.assertNotIn("RemoteException", out + err)              # never an error record shown by its type name
+        return done.returncode, out, err, calls_of(self.state)
+
+    def mount_args(self, packs: str, config: str, data: str) -> list[str]:
+        raise NotImplementedError
+
+    def start_args(self) -> list[str]:
+        return self.mount_args(*(str(self.dirs[k]) for k in ("packs", "config", "data")))
+
+    def down_args(self) -> list[str]:
+        raise NotImplementedError
+
+    def protect_args(self, args: list[str]) -> list[str]:
+        """`args` with the option that makes Data yours alone before the start."""
+        raise NotImplementedError
+
+    def id_options(self, uid: str | None = None, gid: str | None = None) -> tuple[list[str], dict]:
+        """The arguments and the environment that give the container's user and group."""
+        raise NotImplementedError
+
+    def open_up(self, path: Path) -> None:
+        """Let others in to the directory `path` (what the protect option would undo)."""
+        raise NotImplementedError
+
+    def exposure(self, path: Path):
+        """What says who may use `path` (compared before and after a run that must change nothing)."""
+        raise NotImplementedError
+
+    def alias(self, target: Path) -> Path | None:
+        """A new name for the directory `target` that the file system resolves (a link), or None when none can be
+        made here."""
+        raise NotImplementedError
+
+    def tampered(self, outside: Path) -> dict:
+        """label -> (the steps, the stand-in's `act`, by which the container puts something else in place of the
+        secrets directory or the token once the token is there; what the refusal says it is). `outside` is a directory
+        of the host's elsewhere that holds a token-shaped file named token."""
+        raise NotImplementedError
+
+    @staticmethod
+    def release(fifo: Path) -> None:
+        """Let go of a reader that may wait on the FIFO `fifo` (one a script left behind): open it for writing, then
+        close it, so the reader sees its end."""
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except (OSError, AttributeError):
+            pass                                    # no one is reading it, or no FIFO here
+
+    def clear_secrets(self) -> None:
+        """Take away whatever is at DATA/secrets, never through a link or a junction there; a reader that waits on a
+        FIFO there is let go first."""
+        def remove(path: str) -> None:
+            info = os.lstat(path)
+            if stat.S_ISFIFO(info.st_mode):
+                self.release(Path(path))
+            surrogate = getattr(info, "st_file_attributes", 0) & 0x400          # a junction or a link (Windows)
+            if stat.S_ISDIR(info.st_mode) and not surrogate:
+                for child in os.listdir(path):
+                    remove(os.path.join(path, child))
+                os.rmdir(path)
+            elif stat.S_ISDIR(info.st_mode):
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        secrets = self.dirs["data"] / "secrets"
+        if os.path.lexists(secrets):
+            remove(str(secrets))
+
+    # ------------------------------------------------------------------ what every script does
+
+    def compose(self, *command: str) -> list[str]:
+        """A docker compose call as every script makes it: the bundle's compose file and its own env file, never a .env."""
+        return ["compose", "-f", str(self.server / "compose.yaml"), "--env-file", str(self.server / "compose.env"),
+                *command]
+
+    def bundle(self) -> Path:
+        """A copy of the server bundle (the scripts, compose.yaml, compose.env, the Dockerfile) that the scripts then run
+        from, for a test that plants a file beside them."""
+        copy = self.root / "bundle" / "server"
+        copy.mkdir(parents=True)
+        for name in BUNDLE:
+            shutil.copy2(SERVER / name, copy / name)
+        self.server = copy
+        return copy
+
+    def check_started(self, code, out, err, calls, *, built=True):
+        self.assertEqual(code, 0, out + err)
+        kinds = [" ".join(c["argv"][:1] if c["argv"][0] != "compose" else c["command"]) for c in calls]
+        self.assertEqual(kinds, ["image", *(["build"] if built else []), "up", "ps", "inspect"])
+        self.assertEqual(calls[0]["argv"], ["image", "inspect", "the-seed/seed-server:0.1.0"])
+        up = calls[-3]
+        self.assertEqual(up["argv"], self.compose("up", "-d"))
+        self.assertEqual(up["env_file"], str(self.server / "compose.env"))
+        self.assertEqual((up["env"]["SEED_IMAGE"], up["env"]["SEED_PORT"]), ("the-seed/seed-server:0.1.0", "8765"))
+        self.assertIn("seed-server: healthy, MCP at http://127.0.0.1:8765/mcp", out)
+        self.assertIn(f"token fingerprint: {hashlib.sha256(TOKEN).hexdigest()[:8]}", out)
+        return up
+
+    def test_a_missing_mount_source_starts_nothing(self):
+        shutil.rmtree(self.dirs["config"])
+        shutil.rmtree(self.dirs["data"])
+        code, _, err, calls = self.run_script(self.start_args())
+        self.assertEqual(code, 2)
+        self.assertIn("these mount sources are missing; nothing was started", err)
+        self.assertIn("config:", err)
+        self.assertIn("data:", err)
+        self.assertNotIn("packs:", err)
+        self.assertEqual(calls, [])
+
+    def test_a_relative_path_or_one_with_dotdot_starts_nothing(self):
+        packs, config, data = (str(self.dirs[k]) for k in ("packs", "config", "data"))
+        dotdot = os.path.join(packs, "..", "data")              # the data directory itself, the long way round
+        cases = [(self.mount_args("packs", config, data), "packs: packs is not an absolute path"),
+                 (self.mount_args(packs, config, dotdot), f"data: {dotdot} has a .. component")]
+        if WINDOWS:                                                 # what Windows reads as .. once it trims the name
+            trimmed = packs + "\\.. \\data"
+            cases.append((self.mount_args(packs, config, trimmed), f"data: {trimmed} has a .. component"))
+        for args, shown in cases:
+            with self.subTest(args=args):
+                code, out, err, calls = self.run_script(args)       # the working directory holds packs/: it exists
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("these mount sources are refused", err)
+                self.assertIn(shown, err)
+                self.assertEqual(calls, [])
+
+    def test_a_data_directory_that_overlaps_packs_or_config_starts_nothing(self):
+        packs, config, data = self.dirs["packs"], self.dirs["config"], self.dirs["data"]
+        (packs / "data").mkdir()
+        (data / "config").mkdir()
+        cases = [((packs, config, packs / "data"), "packs"),          # data inside packs
+                 ((packs, data / "config", data), "config"),          # config inside data
+                 ((packs, config, packs), "packs")]                   # one directory for both
+        alias = self.alias(packs)
+        if alias is not None:
+            cases.append(((packs, config, alias / "data"), "packs"))  # inside packs, by a link to it
+        for (p, c, d), other in cases:
+            with self.subTest(data=str(d), other=other):
+                self.open_up(d)
+                before = self.exposure(d)
+                code, out, err, calls = self.run_script(self.protect_args(self.mount_args(str(p), str(c), str(d))))
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("the data directory", err)
+                self.assertIn(f"the {other} directory", err)
+                self.assertIn("overlap: the writable mount may neither lie inside a read-only one nor hold one", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.exposure(d), before)              # refused before anything was changed
+
+    def test_it_starts_with_progress_on_stderr_and_builds_a_missing_image(self):
+        code, out, err, calls = self.run_script(self.start_args())
+        self.check_started(code, out, err, calls)
+        self.assertNotIn("No such image", out + err)                # the image check is quiet
+        self.assertIn("load build definition", err)                 # what docker said went through, as text
+        self.assertIn("Container the-seed-seed-server-1  Started", err)
+
+    def test_an_image_that_is_there_is_not_built_again(self):
+        code, out, err, calls = self.run_script(self.start_args(), image="present")
+        self.check_started(code, out, err, calls, built=False)
+
+    def test_a_failed_build_or_start_is_the_scripts_failure(self):
+        code, _, err, calls = self.run_script(self.start_args(), build=1)
+        self.assertNotEqual(code, 0)
+        self.assertEqual([c["argv"][0] for c in calls], ["image", "build"])
+        code, _, err, calls = self.run_script(self.start_args(), image="present", up=1)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(calls[-1]["argv"], self.compose("up", "-d"))
+
+    def test_an_unhealthy_server_is_a_failure(self):
+        """A server that did not become healthy may have refused its token (one others could read must never be used
+        again): the script shows nothing of that token, nor tells where to read it to send it, but where the server's
+        log is, read the way every compose call of the scripts is made."""
+        for health in ("unhealthy", "gone"):
+            with self.subTest(health=health):
+                code, out, err, _ = self.run_script(self.start_args(), image="present", health=health)
+                self.assertEqual(code, 1)
+                self.assertIn(f"seed-server: {health}", out)
+                self.assertNotIn("token fingerprint", out + err)
+                self.assertNotIn("Authorization", out + err)
+                self.assertIn("did not become healthy; see its log: docker compose -f ", err)
+                self.assertIn(" --env-file ", err)
+
+    #: label -> what the token file holds: anything around the token, or anything that is no token
+    UNUSABLE = {"a line feed after it": TOKEN.decode() + "\n", "a carriage return and a line feed after it":
+                TOKEN.decode() + "\r\n", "a space before it": " " + TOKEN.decode(), "a tab after it": TOKEN.decode() + "\t",
+                "a line feed before it": "\n" + TOKEN.decode(), "spaces around it": " " + TOKEN.decode() + " ",
+                "a NUL after it": TOKEN.decode() + "\x00", "too short": TOKEN.decode()[:31], "too long": "a" * 257,
+                "a character outside the alphabet": TOKEN.decode()[:-1] + ".",
+                "an 8-bit byte": TOKEN.decode()[:-1] + "\xe9", "a single character": "a", "empty": ""}
+
+    def test_a_token_file_is_shown_only_when_it_is_the_token_alone(self):
+        """The server takes the token file as the token alone (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it,
+        not even a line end) and refuses anything else, so a script prints a fingerprint only for such a file, and it is
+        then the one the server's log shows: a file with anything around the token, or anything else, shows nothing of
+        it, says to remove it, and is the script's failure."""
+        for label, content in self.UNUSABLE.items():
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.start_args(), image="present", token_bytes=content)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("holds no usable token", err)
+                self.assertNotIn("token fingerprint", out + err)
+                self.assertNotIn("Authorization", out + err)
+                self.assertEqual(calls[-1]["argv"][:2], ["inspect", "--format"])     # started, then judged
+        for label, content in (("32 characters", "a" * 32), ("256 characters", "Z" * 256),
+                               ("every character it may hold", "AZaz09_-" * 4)):
+            with self.subTest(label):
+                code, out, err, _ = self.run_script(self.start_args(), image="present", token_bytes=content)
+                self.assertEqual(code, 0, out + err)
+                self.assertIn(f"token fingerprint: {hashlib.sha256(content.encode()).hexdigest()[:8]}", out)
+
+    def test_a_token_that_is_not_a_file_of_its_own_is_never_read(self):
+        """Once the server is up, the container may have put anything in place of the secrets directory or of the token
+        (it writes there): the token is read only from a regular file that is no link, in a secrets directory that is
+        no link, through one handle of it. Anything else is the script's failure, and nothing of it, or of what a link
+        there leads to, is read, hashed or shown; a FIFO is never waited on."""
+        outside = self.root / "outside"
+        outside.mkdir()
+        elsewhere = b"e" * 40                               # a token-shaped file of the host's
+        (outside / "token").write_bytes(elsewhere)
+        hidden = hashlib.sha256(elsewhere).hexdigest()[:8]
+        for label, (steps, said) in self.tampered(outside).items():
+            with self.subTest(label):
+                try:
+                    code, out, err, calls = self.run_script(self.start_args(), image="present", timeout=60,
+                                                            then=[[s[0], *map(str, s[1:])] for s in steps])
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn(said, err)
+                    self.assertIn("nothing of it is read or shown", err)
+                    self.assertNotIn("token fingerprint", out + err)
+                    self.assertNotIn(hidden, out + err)
+                    self.assertNotIn("Authorization", out + err)
+                    self.assertEqual(calls[-1]["argv"][:2], ["inspect", "--format"])     # started, then refused
+                finally:
+                    self.clear_secrets()
+                    for path in outside.iterdir():
+                        if stat.S_ISFIFO(path.lstat().st_mode):
+                            self.release(path)
+                            path.unlink()
+        self.assertEqual((outside / "token").read_bytes(), elsewhere)
+        code, out, err, calls = self.run_script(self.start_args(), image="present")     # the control
+        self.check_started(code, out, err, calls, built=False)
+
+    def test_a_stray_env_file_beside_compose_yaml_is_never_read(self):
+        """docker compose reads a .env beside its compose file unless it is given another env file: one planted in the
+        bundle could make the container run as root, rename the project or change the image. Every compose call of the
+        scripts names the bundle's own compose.env, and the user the container runs as is never 0."""
+        server = self.bundle()
+        (server / ".env").write_text("SEED_UID=0\nSEED_GID=0\nSEED_PORT=1\nSEED_IMAGE=planted/image\n"
+                                     "COMPOSE_PROJECT_NAME=planted\n", encoding="utf-8")
+        code, out, err, calls = self.run_script(self.start_args())
+        up = self.check_started(code, out, err, calls)
+        self.assertEqual(up["env"]["COMPOSE_PROJECT_NAME"], None)
+        self.assertNotIn(up["env"]["SEED_UID"], (None, "0"))
+        self.assertNotIn(up["env"]["SEED_GID"], (None, "0"))
+        code, out, err, calls = self.run_script(self.down_args())
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([(c["argv"], c["env_file"], c["env"]["COMPOSE_PROJECT_NAME"]) for c in calls],
+                         [(self.compose("down", "--remove-orphans"), str(server / "compose.env"), None)])
+
+    def test_a_port_that_is_not_one_from_1_to_65535_starts_nothing(self):
+        """SEED_PORT is 1 to 65535 in ASCII digits without a leading zero (8765 when it is unset or empty): anything
+        else is refused before anything is looked at, changed or started. compose would refuse some only after the data
+        directory was changed, and take others for another port (0 for any free one, 080 for 80)."""
+        self.open_up(self.dirs["data"])                      # what the protect option would change: it stays as it is
+        before = self.exposure(self.dirs["data"])
+        for value in ("0", "00", "080", "65536", "99999", "123456", "-1", "+80", "80a", " 80", "80 ", "8765:8765",
+                      "1.2.3.4:80", "0x50", "1e3", "８０", "80\n"):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.protect_args(self.start_args()),
+                                                        extra={"SEED_PORT": value})
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("SEED_PORT must be a port number from 1 to 65535", err)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.exposure(self.dirs["data"]), before)
+        self.protect_baseline()
+        for value, published in (("", "8765"), ("1", "1"), ("65535", "65535"), ("9000", "9000")):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_PORT": value}, image="present")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(calls[-3]["env"]["SEED_PORT"], published)
+                self.assertIn(f"MCP at http://127.0.0.1:{published}/mcp", out)
+
+    #: user and group ids that are refused: anything but ASCII digits, a leading zero (0 itself is root), or one past
+    #: 2147483647, the largest Docker takes
+    BAD_IDS = ("0", "00", "007", "-1", "+1", "1e3", " 1", "1 ", "1\n", "１", "0x10", "2147483648", "4294967295",
+               "4294967296", "9999999999", "99999999999", "18446744073709551616")
+
+    def test_a_user_or_group_that_is_not_one_from_1_to_2147483647_starts_nothing(self):
+        """The container's user and group are each 1 to 2147483647 in ASCII digits without a leading zero (0 is root,
+        and Docker takes no larger one), checked next to the port, before anything is looked at, changed or started:
+        Docker would refuse a larger one only after the protect option had changed the data directory."""
+        self.open_up(self.dirs["data"])                      # what the protect option would change: it stays as it is
+        before = self.exposure(self.dirs["data"])
+        shutil.rmtree(self.dirs["config"])                   # a missing mount source: refused before it is looked at
+        for which in ("uid", "gid"):
+            for value in self.BAD_IDS:
+                with self.subTest(which=which, value=value):
+                    args, env = self.id_options(**{which: value})
+                    code, out, err, calls = self.run_script([*self.protect_args(self.start_args()), *args], extra=env)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)",
+                                  err)
+                    self.assertIn("nothing was started", err)
+                    self.assertNotIn("mount sources", err)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(self.exposure(self.dirs["data"]), before)
+        self.dirs["config"].mkdir()
+        self.protect_baseline()
+        for value in ("1", "1000", "2147483647"):
+            with self.subTest(accepted=value):
+                args, env = self.id_options(uid=value, gid=value)
+                code, out, err, calls = self.run_script([*self.start_args(), *args], extra=env, image="present")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual((calls[-3]["env"]["SEED_UID"], calls[-3]["env"]["SEED_GID"]), (value, value))
+
+    def test_a_control_character_in_a_refused_port_or_id_is_not_shown(self):
+        """A SEED_PORT or container user or group holding a control character (U+0000 to U+001F, or U+007F) is refused
+        with a message that says so and prints none of the value; nothing is started."""
+        for value in ("80\n", "80\r", "80\t", "80\x01", "80\x1b", "80\x1f", "80\x7f"):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_PORT": value})
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("SEED_PORT", err)
+                self.assertIn("holds a control character", err)
+                self.assertIn("nothing was started", err)
+                self.assertNotIn("not '", err)
+                self.assertIsNone(re.search(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]", out + err))
+                self.assertEqual(calls, [])
+        for which in ("uid", "gid"):
+            for value in ("1\n", "1\r", "1\t", "1\x01", "1\x1b", "1\x1f", "1\x7f"):
+                with self.subTest(which=which, value=value):
+                    args, env = self.id_options(**{which: value})
+                    code, out, err, calls = self.run_script([*self.start_args(), *args], extra=env)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("must be a number from 1 to 2147483647", err)
+                    self.assertIn("holds a control character", err)
+                    self.assertIn("nothing was started", err)
+                    self.assertNotIn("not '", err)
+                    self.assertIsNone(re.search(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]", out + err))
+                    self.assertEqual(calls, [])
+
+    def test_down_needs_no_port_either(self):
+        """Stopping publishes nothing: a SEED_PORT the environment holds, usable or not, is replaced by a placeholder
+        compose accepts, as the mount variables are."""
+        for value in ("not-a-port", "0", "9000"):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.down_args(), extra={"SEED_PORT": value})
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual([(c["argv"], c["env"]["SEED_PORT"]) for c in calls],
+                                 [(self.compose("down", "--remove-orphans"), "8765")])
+
+    def test_down_needs_none_of_the_directories(self):
+        for path in self.dirs.values():
+            shutil.rmtree(path)
+        code, out, err, calls = self.run_script(self.down_args())
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([c["argv"] for c in calls], [self.compose("down", "--remove-orphans")])
+        self.assertTrue(all(calls[0]["env"][k] for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA")))
+        self.assertIn("seed-server: stopped and removed", out)
+        code, out, err, calls = self.run_script(self.down_args(), down=1)
+        self.assertEqual(code, 1)
+        self.assertIn("docker compose down failed (exit code 1)", err)
+
+
+# --------------------------------------------------------------------------- Linux and macOS
+
+SHELL_SCRIPTS = {"run_linux.sh": "sha256sum", "run_mac.sh": "shasum"}
+
+
+class ShellScript(ScriptCase):
+    script = ""
+
+    def command(self, args):
+        return ["sh", str(self.server / self.script), *args]
+
+    def mount_args(self, packs, config, data):
+        return [packs, config, data]
+
+    def down_args(self):
+        return ["down"]
+
+    def protect_args(self, args):
+        return ["--protect-data", *args]
+
+    def id_options(self, uid=None, gid=None):
+        return [], {k: v for k, v in (("SEED_UID", uid), ("SEED_GID", gid)) if v is not None}
+
+    def open_up(self, path):
+        path.chmod(0o755)
+
+    def exposure(self, path):
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def alias(self, target):
+        link = self.root / "alias"
+        link.symlink_to(target, target_is_directory=True)
+        return link
+
+    def tampered(self, outside):
+        secrets = self.dirs["data"] / "secrets"
+        token = secrets / "token"
+        file, directory = "is not a file of its own", "is not a directory of its own"
+        return {
+            "the token replaced by a FIFO": ([("remove", token), ("fifo", token)], file),
+            "the token replaced by a link to a file elsewhere":
+                ([("remove", token), ("link", outside / "token", token)], file),
+            "the token replaced by a link to a file beside it":
+                ([("write", secrets / "real"), ("remove", token), ("link", "real", token)], file),
+            "the token replaced by a link to a FIFO elsewhere":
+                ([("fifo", outside / "fifo"), ("remove", token), ("link", outside / "fifo", token)], file),
+            "the token replaced by a directory": ([("remove", token), ("mkdir", token)], file),
+            "the secrets directory replaced by a link to a directory elsewhere":
+                ([("remove", secrets), ("link", outside, secrets)], directory),
+            "the secrets directory replaced by a file": ([("remove", secrets), ("write", secrets)], directory),
+        }
+
+    def protect_baseline(self):
+        self.dirs["data"].chmod(0o700)
+
+    def mode(self) -> int:
+        return stat.S_IMODE(self.dirs["data"].stat().st_mode)
+
+    def test_it_starts_as_you_with_the_resolved_directories(self):
+        code, out, err, calls = self.run_script(self.start_args())
+        up = self.check_started(code, out, err, calls)
+        for key in ("packs", "config", "data"):
+            self.assertEqual(up["env"][f"SEED_{key.upper()}"], os.path.realpath(self.dirs[key]))
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), (str(os.getuid()), str(os.getgid())))
+
+    def test_a_data_directory_others_can_enter_or_read_starts_nothing(self):
+        fix = f"chmod 700 '{os.path.realpath(self.dirs['data'])}'"
+        for mode in (0o755, 0o750, 0o705, 0o701, 0o710, 0o720, 0o702):
+            with self.subTest(mode=oct(mode)):
+                self.dirs["data"].chmod(mode)
+                code, out, err, calls = self.run_script(self.start_args())
+                self.assertEqual(code, 2)
+                self.assertIn("nothing was started", err)
+                self.assertIn("  " + fix + "\n", err)                  # the one command that fixes it
+                self.assertEqual(calls, [])
+                self.assertEqual(self.mode(), mode)                    # and nothing was changed
+        self.dirs["data"].chmod(0o700)
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    #: label -> (what a stand-in `ls -ld` says of the data directory, DIR for its path; its exit code; private)
+    MODES = {
+        "ls fails": ("", 2, False),
+        "ls says nothing": ("", 0, False),
+        "a mode ls could not read": ("d????????? ? ? ? ?            ? DIR", 0, False),
+        "no mode at all": ("total 0", 0, False),
+        "a mode cut short": ("drwx-----", 0, False),
+        "a file's mode": ("-rwx------ 1 u g 0 Dec 15 00:00 DIR", 0, False),
+        "others may read": ("drwx---r-- 2 u g 40 Dec 15 00:00 DIR", 0, False),
+        "the group may enter": ("drwx--s--- 2 u g 40 Dec 15 00:00 DIR", 0, False),
+        "others may enter": ("drwx-----t 2 u g 40 Dec 15 00:00 DIR", 0, False),
+        "private": ("drwx------ 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "set-group-ID alone": ("drwx--S--- 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "sticky alone": ("drwx-----T 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "an access control list mark after it": ("drwx------+ 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "an extended attribute mark after it": ("drwx------@ 2 u g 40 Dec 15 00:00 DIR", 0, True),
+    }
+
+    def test_a_mode_that_is_not_seen_to_be_private_counts_as_open(self):
+        """The data directory is taken for yours alone only when `ls -ld` shows a private mode (no letter for its group
+        or others but S or T, which let no one in); anything else counts as open to others: an ls that fails or says
+        nothing, a mode it could not read, anything that is no directory's mode. Refused, and with --protect-data made
+        private by chmod 700 and then required to show a private mode. The data directory here is private: only what
+        ls says of it differs."""
+        data = os.path.realpath(self.dirs["data"])
+        for label, (said, status, private) in self.MODES.items():
+            line = said.replace("DIR", data)
+            self.stand_in("ls", f'if [ "$1" = -ld ] && {{ [ "$2" = "{data}" ] || [ "$2" = . ]; }}; then\n'
+                                f"  printf '%s' {shlex.quote(line + chr(10) if line else '')}; exit {status}\nfi\n"
+                                'exec "$REAL" "$@"')
+            for protect in (False, True):
+                with self.subTest(label, protect=protect):
+                    args = self.protect_args(self.start_args()) if protect else self.start_args()
+                    code, out, err, calls = self.run_script(args, image="present")
+                    if private:
+                        self.assertEqual(code, 0, out + err)
+                    else:
+                        self.assertEqual(code, 2, out + err)
+                        self.assertIn("nothing was started", err)
+                        self.assertEqual(calls, [])
+                    self.assertEqual(self.mode(), 0o700)
+
+    def test_an_overlap_is_seen_whatever_grep_and_head_answer(self):
+        """Whether the mounts overlap is judged by the script itself from what stat says of each directory: a grep or a
+        head that fails (here, stand-ins that say nothing and exit 2) never lets an overlap go unseen."""
+        for name in ("grep", "head"):
+            self.stand_in(name, "exit 2")
+        packs, config, data = self.dirs["packs"], self.dirs["config"], self.dirs["data"]
+        (packs / "data").mkdir(mode=0o700)
+        (data / "config").mkdir()
+        for (p, c, d), other in (((packs, config, packs / "data"), "packs"), ((packs, data / "config", data), "config"),
+                                 ((packs, config, packs), "packs")):
+            with self.subTest(data=str(d), other=other):
+                code, out, err, calls = self.run_script(self.mount_args(str(p), str(c), str(d)))
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(f"the {other} directory", err)
+                self.assertIn("overlap: the writable mount may neither lie inside a read-only one nor hold one", err)
+                self.assertEqual(calls, [])
+
+    def test_protect_data_closes_it_then_starts(self):
+        self.dirs["data"].chmod(0o755)
+        code, out, err, calls = self.run_script(["--protect-data", *self.start_args()])
+        self.check_started(code, out, err, calls)
+        self.assertEqual(self.mode(), 0o700)
+        self.assertIn("made " + os.path.realpath(self.dirs["data"]) + " yours alone: chmod 700", out)
+
+    def stand_in(self, name: str, body: str) -> None:
+        """A stand-in for the command `name`, first on PATH: a shell script whose body runs the real one as "$REAL"."""
+        real = shutil.which(name)
+        script = self.state / name
+        script.write_text(f'#!/bin/sh\nREAL={real}\n{body}\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.addCleanup(lambda: script.unlink(missing_ok=True))
+
+    def test_protect_data_changes_the_directory_that_was_looked_at_or_nothing(self):
+        """--protect-data changes the data directory that was looked at, by itself (the working directory of the
+        change, its device and inode checked), never by its name again: a link or another directory put in its place
+        meanwhile (here, by a chmod that swaps it before it runs) is neither changed nor started, and is reported."""
+        data = self.dirs["data"]
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        before = self.root / "data-before"
+        swap = f'[ -e "{before}" ] || {{ mv "{data}" "{before}" && '
+        cases = {        # label -> (the command whose stand-in swaps it, its body, the mode the original then has)
+            "a link to another directory, while it is changed":
+                ("chmod", swap + f'ln -s "{elsewhere}" "{data}"; }}\nexec "$REAL" "$@"', 0o700),
+            "another directory, while it is changed":
+                ("chmod", swap + f'mkdir "{data}" && "$REAL" 755 "{data}"; }}\nexec "$REAL" "$@"', 0o700),
+            "another directory, before it is changed":     # the last look at its mode, then the swap
+                ("ls", f'"$REAL" "$@"; status=$?\nif [ "$2" = "{os.path.realpath(data)}" ]; then '
+                       + swap + f'mkdir "{data}" && chmod 755 "{data}"; }}; fi\nexit $status', 0o755),
+        }
+        for label, (command, body, original) in cases.items():
+            with self.subTest(label):
+                data.chmod(0o755)
+                elsewhere.chmod(0o755)
+                self.stand_in(command, body)
+                try:
+                    code, out, err, calls = self.run_script(self.protect_args(self.start_args()))
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("changed while it was being made yours alone", err)
+                    self.assertIn("nothing was started", err)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(stat.S_IMODE(elsewhere.stat().st_mode), 0o755)      # nothing else was changed
+                    self.assertEqual(stat.S_IMODE(before.stat().st_mode), original)     # only what was looked at
+                    if not data.is_symlink():
+                        self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o755)      # not what took its place
+                finally:
+                    (self.state / command).unlink()
+                    if before.exists():
+                        if data.is_symlink():
+                            data.unlink()
+                        elif data.exists():
+                            shutil.rmtree(data)
+                        before.rename(data)
+        data.chmod(0o755)
+        self.stand_in("chmod", 'exec "$REAL" "$@"')                                # the control: nothing swapped
+        code, out, err, calls = self.run_script(self.protect_args(self.start_args()), image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.mode(), 0o700)
+
+    def test_a_token_or_secrets_swapped_while_it_is_read_is_never_read(self):
+        """The token is read from the secrets directory that was looked at (its device and inode checked once the read
+        runs in it) through one open file whose device and inode are those of the token that was looked at: a link put
+        in place of either between the look and the read (here, by a stand-in stat right after it answered for that
+        look) is never read, and nothing of what it leads to is hashed or shown."""
+        outside = self.root / "outside"
+        outside.mkdir()
+        elsewhere = b"e" * 40
+        (outside / "token").write_bytes(elsewhere)
+        hidden = hashlib.sha256(elsewhere).hexdigest()[:8]
+        secrets = os.path.realpath(self.dirs["data"]) + "/secrets"
+        mark = self.state / "swapped"
+        cases = {        # label -> (the path the look names, the swap made right after it)
+            "the token, once it was looked at": ("token", f'mv token token.was && ln -s "{outside}/token" token'),
+            "the secrets directory, once it was looked at":
+                (secrets, f'mv "{secrets}" "{secrets}.was" && ln -s "{outside}" "{secrets}"'),
+        }
+        for label, (looked, swap) in cases.items():
+            with self.subTest(label):
+                self.stand_in("stat", '"$REAL" "$@"; status=$?\nfor last; do :; done\n'
+                                      'case " $* " in *" -L "*) ;; *) '
+                                      f'if [ "$last" = "{looked}" ] && [ ! -e "{mark}" ]; '
+                                      f'then : > "{mark}"; {swap}; fi ;; esac\nexit $status')
+                try:
+                    code, out, err, calls = self.run_script(self.start_args(), image="present")
+                    self.assertTrue(mark.exists())                          # the swap was made
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn("changed while the token was read", err)
+                    self.assertIn("nothing of it is read or shown", err)
+                    self.assertNotIn("token fingerprint", out + err)
+                    self.assertNotIn(hidden, out + err)
+                finally:
+                    (self.state / "stat").unlink()
+                    mark.unlink(missing_ok=True)
+                    self.clear_secrets()
+                    if os.path.lexists(secrets + ".was"):
+                        shutil.rmtree(secrets + ".was")
+        code, out, err, calls = self.run_script(self.start_args(), image="present")         # the control
+        self.check_started(code, out, err, calls, built=False)
+
+    def test_the_fingerprint_is_of_the_bytes_that_were_judged(self):
+        """The token is read once, and the fingerprint is of the very bytes that were judged: the file changed right
+        after that read (here, by a stand-in tr once it has done its work) never changes what is shown."""
+        token = self.dirs["data"] / "secrets" / "token"
+        other = b"o" * 50
+        mark = self.state / "changed"
+        self.stand_in("tr", '"$REAL" "$@"; status=$?\n'
+                            f'if [ -e "{token}" ] && [ ! -e "{mark}" ]; then : > "{mark}"; '
+                            f'printf %s "{other.decode()}" > "{token}"; fi\nexit $status')
+        code, out, err, calls = self.run_script(self.start_args(), image="present")
+        self.assertTrue(mark.exists())                                      # the file was changed after the read
+        self.check_started(code, out, err, calls, built=False)              # the fingerprint of what was judged
+        self.assertNotIn(hashlib.sha256(other).hexdigest()[:8], out + err)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read a file its mode keeps others from")
+    def test_a_token_that_is_there_but_cannot_be_read_is_not_reported_as_missing(self):
+        """A token that is there but cannot be read (its mode keeps the caller out) gets its own line: it belongs to the
+        container's user, to read as that user or with sudo, not that it is not there yet."""
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir(mode=0o700)
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        token.chmod(0o000)
+        code, out, err, calls = self.run_script(self.start_args(), image="present", token=None)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("the token is there but belongs to the container's user; read it as that user or with sudo", err)
+        self.assertNotIn("not there yet", err)
+        self.assertNotIn("token fingerprint", out + err)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root can enter a directory its mode keeps others from")
+    def test_a_secrets_directory_that_cannot_be_entered_is_not_reported_as_changed(self):
+        """The token is 0600 inside a 0700 secrets directory owned by the container's user; a caller who is not that
+        user cannot enter the directory (here its mode is 000): the token gets the line that it is there but cannot
+        be read, not the line that it changed while it was read."""
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir(mode=0o700)
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        token.chmod(0o600)
+        secrets.chmod(0o000)
+        try:
+            code, out, err, calls = self.run_script(self.start_args(), image="present", token=None)
+        finally:
+            secrets.chmod(0o700)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("the token is there but belongs to the container's user; read it as that user or with sudo", err)
+        self.assertNotIn("changed while the token was read", err)
+        self.assertNotIn("token fingerprint", out + err)
+
+    # ------------------------------------------------------------------ macOS access control lists
+
+    def acls(self) -> str:
+        """Where access control lists come from: macOS's own (`chmod +a`), or, where ls has no -e (Linux), stand-ins for
+        macOS's `ls -e` (the entries a state file gives a path, after the line of the real ls) and `chmod -N` (which
+        empties them). run_mac.sh is the script that reads them."""
+        if self.script != "run_mac.sh":
+            self.skipTest("access control lists beyond the mode are macOS's")
+        if sys.platform == "darwin":
+            return "real"
+        state = self.state / "acls.json"
+        state.write_text("{}", encoding="utf-8")
+        helper = self.state / "acl_standin.py"
+        helper.write_text(ACL_STANDIN, encoding="utf-8")
+        for name in ("ls", "chmod"):
+            self.stand_in(name, f'exec "{sys.executable}" -B "{helper}" {name} "$REAL" "{state}" "$@"')
+        return "emulated"
+
+    def give_acl(self, kind: str, path: Path, rule: str = "allow") -> None:
+        """An entry that lets everyone read what `path` holds (or, with rule "deny", one that keeps everyone from
+        deleting it, as a home folder's own folders have)."""
+        rights = ("delete" if rule == "deny" else "list,search,readattr" if path.is_dir() else "read,readattr")
+        if kind == "real":
+            subprocess.run(["chmod", "+a", f"everyone {rule} {rights}", str(path)], check=True)
+            return
+        state = self.state / "acls.json"
+        acls = json.loads(state.read_text(encoding="utf-8"))
+        acls.setdefault(os.path.realpath(path), []).append(f" {len(acls.get(os.path.realpath(path), []))}: "
+                                                          f"group:everyone {rule} {rights}")
+        state.write_text(json.dumps(acls), encoding="utf-8")
+
+    def has_acl(self, kind: str, path: Path) -> bool:
+        if kind == "real":
+            return len(subprocess.run(["ls", "-lde", str(path)], capture_output=True, check=True).stdout.splitlines()) > 1
+        return bool(json.loads((self.state / "acls.json").read_text(encoding="utf-8")).get(os.path.realpath(path)))
+
+    def clear_acl(self, kind: str, path: Path) -> None:
+        if kind == "real":
+            subprocess.run(["chmod", "-N", str(path)], check=True)
+            return
+        state = self.state / "acls.json"
+        acls = json.loads(state.read_text(encoding="utf-8"))
+        acls.pop(os.path.realpath(path), None)
+        state.write_text(json.dumps(acls), encoding="utf-8")
+
+    def test_an_access_control_list_on_the_data_directory_is_refused_or_removed(self):
+        """On macOS an access control list can let others in whatever the mode says, and the mode does not show it: a
+        data directory with one is refused with the command that removes it and makes the mode 700, and
+        --protect-data runs that command (on the directory that was looked at) and starts. A list of deny entries
+        alone lets no one in: started as it is."""
+        kind = self.acls()
+        data = self.dirs["data"]
+        self.give_acl(kind, data, "deny")
+        code, out, err, _ = self.run_script(self.start_args(), image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.has_acl(kind, data))                                  # left as it was
+        self.give_acl(kind, data)
+        fix = f"chmod -N '{os.path.realpath(data)}' && chmod 700 '{os.path.realpath(data)}'"
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("has an access control list", err)
+        self.assertIn("  " + fix + "\n", err)
+        self.assertEqual(calls, [])
+        self.assertTrue(self.has_acl(kind, data))                                  # nothing was changed
+        code, out, err, calls = self.run_script(self.protect_args(self.start_args()), image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("made " + os.path.realpath(data) + " yours alone: " + fix, out)
+        self.assertFalse(self.has_acl(kind, data))
+        self.assertEqual(self.mode(), 0o700)
+
+    def test_an_access_control_list_that_cannot_be_judged_counts_as_one(self):
+        """run_mac.sh reads the entries of an access control list from what `ls -le` says by itself: a sed or a grep
+        that fails (stand-ins that say nothing and exit 2) never lets an allow entry go unseen, and an `ls -le` that
+        fails or shows nothing at all counts as a list that lets others in."""
+        kind = self.acls()
+        data = os.path.realpath(self.dirs["data"])
+        before = self.state / "ls-before"               # what answers every other ls call: the ACL stand-in, or ls
+        if (self.state / "ls").exists():
+            (self.state / "ls").rename(before)
+        else:
+            before.symlink_to(shutil.which("ls"))
+        cases = {"sed and grep fail, an allow entry": (None, True), "ls -le shows nothing": ("exit 0", False),
+                 "ls -le fails": ("exit 1", False)}
+        for label, (says, entry) in cases.items():
+            with self.subTest(label):
+                if entry:
+                    self.give_acl(kind, self.dirs["data"])
+                    for name in ("sed", "grep"):
+                        self.stand_in(name, "exit 2")
+                body = (f'if [ "$1" = -lde ] && [ "$2" = "{data}" ]; then {says}; fi\n' if says else "")
+                self.stand_in("ls", body + f'exec "{before}" "$@"')
+                try:
+                    code, out, err, calls = self.run_script(self.start_args())
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("has an access control list", err)
+                    self.assertEqual(calls, [])
+                finally:
+                    for name in ("sed", "grep"):
+                        (self.state / name).unlink(missing_ok=True)
+                    if entry:
+                        self.clear_acl(kind, self.dirs["data"])
+
+    def test_a_secrets_directory_or_token_with_an_access_control_list_is_never_repaired(self):
+        """A secrets directory or token that an access control list may open to others is refused with the command
+        that deletes the secrets directory, --protect-data included, and nothing is changed: the token may be known to
+        others already."""
+        kind = self.acls()
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir(mode=0o700)
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        token.chmod(0o600)
+        for path in (secrets, token):
+            for protect in (False, True):
+                with self.subTest(path=path.name, protect=protect):
+                    self.give_acl(kind, path)
+                    args = self.protect_args(self.start_args()) if protect else self.start_args()
+                    code, out, err, calls = self.run_script(args)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn(f"{os.path.realpath(path)} has an access control list", err)
+                    self.assertIn(f"\n  rm -rf '{os.path.realpath(secrets)}'\n", err)
+                    self.assertEqual(calls, [])
+                    self.assertTrue(self.has_acl(kind, path))                       # never repaired
+                    self.assertEqual(token.read_bytes(), TOKEN)
+                    self.clear_acl(kind, path)
+
+    def test_a_control_character_in_a_mount_path_starts_nothing(self):
+        """A mount source, or a component of what it resolves to (a link followed), that holds a control character
+        (U+0000 to U+001F, or U+007F) is refused: the shell would drop a trailing line feed and resolve the directory to
+        another one, and none of them can be shown as it is (an escape could rewrite what the terminal shows). Refused
+        without showing the path, nothing changed, nothing started."""
+        packs, config = self.dirs["packs"], self.dirs["config"]
+
+        def directory(*names: str) -> Path:
+            path = self.root.joinpath(*names)
+            path.mkdir(parents=True)
+            path.chmod(0o700)
+            return path
+        trailing = directory("data\n")
+        real = directory("real\n")
+        (self.root / "alias").symlink_to(real, target_is_directory=True)
+        tabbed = directory("tab\tbed")
+        (self.root / "alias-tab").symlink_to(tabbed, target_is_directory=True)
+        cases = {
+            "a data directory whose name ends with a line feed": (packs, config, trailing),
+            "a carriage return in the name": (packs, config, directory("carriage\rreturn")),
+            "a line feed in a directory above the data directory": (packs, config, directory("mid\ndir", "data")),
+            "a pack directory whose name ends with a line feed": (trailing, config, self.dirs["data"]),
+            "a link to a directory whose name ends with a line feed": (packs, config, self.root / "alias"),
+            "a missing directory named with a line break": (packs, config, self.root / "missing\n"),
+            "a tab in the name": (packs, config, tabbed),
+            "an escape in the name": (packs, config, directory("esc\x1b[2Jape")),
+            "U+0001 at the start of the name": (packs, config, directory("\x01data")),
+            "U+001F at the end of the name": (packs, config, directory("data\x1f")),
+            "U+007F in the name": (packs, config, directory("de\x7flete")),
+            "an escape in a directory above the config directory": (packs, directory("up\x1bper", "config"),
+                                                                     self.dirs["data"]),
+            "a link to a directory whose name holds a tab": (packs, config, self.root / "alias-tab"),
+        }
+        for label, mounts in cases.items():
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.protect_args(self.mount_args(*map(str, mounts))))
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("control character", err)
+                self.assertIn("nothing was started", err)
+                self.assertIsNone(re.search(r"[\x00-\x09\x0b-\x1f\x7f]", out + err))      # shown as nothing
+                self.assertEqual(calls, [])
+                self.assertEqual(self.mode(), 0o700)
+
+    def test_a_quote_in_the_data_path_is_quoted_in_the_fix(self):
+        odd = self.root / "it's data"
+        odd.mkdir(mode=0o755)
+        odd.chmod(0o755)
+        code, _, err, calls = self.run_script([str(self.dirs["packs"]), str(self.dirs["config"]), str(odd)])
+        self.assertEqual(code, 2)
+        self.assertIn("chmod 700 '" + os.path.realpath(odd).replace("'", "'\\''") + "'", err)
+        self.assertEqual(calls, [])
+
+    def test_the_container_never_runs_as_root(self):
+        fake_id = self.state / "id"                     # first on PATH: you are root
+        fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+        fake_id.chmod(0o755)
+        code, _, err, calls = self.run_script(self.start_args())
+        self.assertEqual(code, 2)
+        self.assertIn("you are root, and the container never runs as root: set SEED_UID and SEED_GID", err)
+        self.assertEqual(calls, [])
+        code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_UID": "1234", "SEED_GID": "2345"})
+        up = self.check_started(code, out, err, calls)
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("1234", "2345"))
+        for extra in ({"SEED_UID": "1234"}, {"SEED_UID": "0", "SEED_GID": "2345"}):     # root's group, or root itself
+            with self.subTest(extra=extra):
+                code, _, err, calls = self.run_script(self.start_args(), extra=extra)
+                self.assertEqual(code, 2)
+                self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)", err)
+                self.assertEqual(calls, [])
+        fake_id.unlink()
+        for extra in ({"SEED_UID": "0"}, {"SEED_GID": "0"}, {"SEED_UID": "x1"}, {"SEED_UID": "00"}):
+            with self.subTest(extra=extra):
+                code, _, err, calls = self.run_script(self.start_args(), extra=extra)
+                self.assertEqual(code, 2)
+                self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)", err)
+                self.assertEqual(calls, [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("unshare") and shutil.which("mount"),
+                         "a bind mount in a user namespace is Linux's")
+    def test_an_overlap_through_another_mount_is_seen_by_identity(self):
+        """Mounts are compared by what they are (device and inode of each directory and of every one above it), never
+        by how they are spelled: a data directory reached through another mount of the packs (made in a user namespace
+        of this test's own) is still inside them, and the data directory is still the packs' too."""
+        if subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True).returncode:
+            self.skipTest("unprivileged user namespaces are not available here")
+        packs, config, data = self.dirs["packs"], self.dirs["config"], self.dirs["data"]
+        (packs / "inner").mkdir(mode=0o700)
+        (packs / "inner").chmod(0o700)
+        alias = self.root / "alias"
+        alias.mkdir()
+        cases = [("data inside packs, through another mount of packs", packs, alias, (packs, config, alias / "inner"),
+                  "packs"),
+                 ("data is packs, through another mount of it", packs, alias, (packs, config, alias), "packs"),
+                 ("packs hold data, through another mount of their parent", self.root, alias, (alias, config, data),
+                  "packs")]
+        for label, source, mount, (p, c, d), other in cases:
+            with self.subTest(label):
+                self.plan()
+                log = self.state / "calls.jsonl"
+                if log.exists():
+                    log.unlink()
+                done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+                                       'mount --bind "$1" "$2" && shift 2 && exec "$@"', "sh", str(source), str(mount),
+                                       *self.command(self.mount_args(str(p), str(c), str(d)))],
+                                      capture_output=True, timeout=300, cwd=str(self.root),
+                                      env=self.environment({"SEED_UID": "1000", "SEED_GID": "1000"}))
+                err = done.stderr.decode("utf-8", "replace")
+                self.assertEqual(done.returncode, 2, err)
+                self.assertIn(f"the {other} directory", err)
+                self.assertIn("overlap: the writable mount may neither lie inside a read-only one nor hold one", err)
+                self.assertEqual(calls_of(self.state), [])
+
+    def test_the_bundle_is_the_one_beside_the_script_whatever_cdpath_says(self):
+        """The script takes its bundle (compose.yaml, compose.env, the Dockerfile) from where it is itself: a CDPATH in
+        the environment, which would send the relative cd that finds it elsewhere and print where it went, changes
+        nothing, whether it names a decoy bundle of the same name, the bundle's own directory, or both."""
+        server = self.bundle()
+        decoy = self.root / "decoy" / "server"
+        decoy.mkdir(parents=True)
+        for name in BUNDLE:
+            shutil.copy2(SERVER / name, decoy / name)
+        for label, cdpath in (("a decoy bundle", str(decoy.parent)), ("the bundle's own directory", str(server.parent)),
+                              ("both", f"{decoy.parent}:{server.parent}")):
+            with self.subTest(label):
+                code, out, err, calls = self.run_script([], extra={"CDPATH": cdpath}, cwd=server.parent,
+                                                        command=["sh", f"server/{self.script}", *self.start_args()])
+                self.check_started(code, out, err, calls)
+                self.assertEqual(calls[1]["argv"][:3], ["build", "-f", str(server / "Dockerfile")])
+                self.assertNotIn(str(decoy), out + err)
+
+    #: label -> what is put at DATA/secrets ("secrets") or at DATA/secrets/token ("token") before the start
+    NOT_ITSELF = {
+        "the secrets directory is a link to a directory elsewhere": ("secrets", "link"),
+        "the secrets directory is a link that leads nowhere": ("secrets", "dangling"),
+        "the secrets directory is a file": ("secrets", "file"),
+        "the token is a link to a file elsewhere": ("token", "link"),
+        "the token is a link to a file beside it": ("token", "beside"),
+        "the token is a FIFO": ("token", "fifo"),
+        "the token is a directory": ("token", "directory"),
+    }
+
+    def put_in_place(self, where: str, what: str, outside: Path) -> None:
+        """Put `what` at DATA/secrets or DATA/secrets/token (the secrets directory itself made private when it is not
+        the one replaced); `outside` is a directory elsewhere holding a token-shaped file named token."""
+        secrets = self.dirs["data"] / "secrets"
+        if where == "token":
+            secrets.mkdir(mode=0o700)
+            secrets.chmod(0o700)
+        place = secrets if where == "secrets" else secrets / "token"
+        if what == "link":
+            place.symlink_to(outside if where == "secrets" else outside / "token")
+        elif what == "dangling":
+            place.symlink_to(self.root / "nowhere")
+        elif what == "file":
+            place.write_bytes(TOKEN)
+        elif what == "beside":
+            (secrets / "real").write_bytes(TOKEN)
+            place.symlink_to("real")
+        elif what == "fifo":
+            os.mkfifo(place)
+        elif what == "directory":
+            place.mkdir()
+
+    def test_a_secrets_directory_or_token_that_is_not_itself_is_refused_before_anything_is_looked_at(self):
+        """Before the start, the secrets directory and its token are looked at as themselves: one that is a link (to
+        anywhere), or that is no directory, no regular file (a FIFO, a directory), is refused with the command that
+        deletes the secrets directory, --protect-data included, before any access control list is looked at (what a
+        link leads to is never judged: here it has a list that lets everyone read it) and before anything is changed
+        or started. A FIFO is never opened."""
+        kind = self.acls() if self.script == "run_mac.sh" else None
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "token").write_bytes(b"t" * 40)
+        if kind:
+            self.give_acl(kind, outside)
+            self.give_acl(kind, outside / "token")
+        secrets = os.path.realpath(self.dirs["data"]) + "/secrets"
+        for label, (where, what) in self.NOT_ITSELF.items():
+            for protect in (False, True):
+                with self.subTest(label, protect=protect):
+                    self.open_up(self.dirs["data"])
+                    self.put_in_place(where, what, outside)
+                    try:
+                        args = self.protect_args(self.start_args()) if protect else self.start_args()
+                        code, out, err, calls = self.run_script(args, timeout=60, token="")    # the stand-in
+                        self.assertEqual(code, 2, out + err)                                  # writes none
+                        self.assertIn("nothing was started", err)
+                        self.assertIn(f"\n  rm -rf '{secrets}'\n", err)
+                        self.assertNotIn("access control list", err)
+                        self.assertEqual(calls, [])
+                        self.assertEqual(self.mode(), 0o755)                         # nothing was changed
+                        self.assertEqual((outside / "token").read_bytes(), b"t" * 40)
+                        if kind:
+                            self.assertTrue(self.has_acl(kind, outside))
+                    finally:
+                        self.clear_secrets()
+        self.protect_baseline()
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    def test_usage_errors(self):
+        for args in (["--protect-data", "down"], ["--bogus", "a", "b", "c"], ["a", "b", "c", "d"]):
+            with self.subTest(args=args):
+                code, _, err, calls = self.run_script(args)
+                self.assertEqual(code, 2)
+                self.assertIn("usage:", err)
+                self.assertEqual(calls, [])
+
+
+def shell_case(name: str, tool: str):
+    reason = ("the shell scripts are for Linux and macOS" if WINDOWS
+              else None if shutil.which(tool) and shutil.which("sh") else f"{tool} is not installed here")
+    case = type(f"RunScript_{name.replace('.', '_')}", (ShellScript,), {"script": name})
+    return unittest.skip(reason)(case) if reason else case
+
+
+for _name, _tool in SHELL_SCRIPTS.items():
+    globals()[f"RunScript_{_name.replace('.', '_')}"] = shell_case(_name, _tool)
+
+
+# --------------------------------------------------------------------------- Windows
+
+EVERYONE, USERS, AUTHENTICATED = "S-1-1-0", "S-1-5-32-545", "S-1-5-11"
+SYSTEM, ADMINISTRATORS = "S-1-5-18", "S-1-5-32-544"
+OWNER_RIGHTS = "S-1-3-4"           # newer Pythons write it on a directory they make private (with SYSTEM, Administrators)
+
+
+def current_sid() -> str:
+    out = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, check=True).stdout
+    return out.decode("mbcs").strip().split(",")[-1].strip('"')
+
+
+def icacls(*args: str) -> None:
+    subprocess.run(["icacls", *args], capture_output=True, check=True)
+
+
+def short_path(path: Path) -> str | None:
+    """The 8.3 form of `path`, or None when the volume makes no short names."""
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(32768)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 32768):
+        return None
+    return buffer.value
+
+
+def readers(path: Path) -> set[str]:
+    """The SIDs of the Allow entries of `path`'s access list."""
+    literal = str(path).replace("'", "''")
+    script = (f"(Get-Acl -LiteralPath '{literal}').GetAccessRules($true, $true, "
+              "[System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' } | "
+              "ForEach-Object { $_.IdentityReference.Value }")
+    out = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                         check=True).stdout
+    return set(out.decode("mbcs").split())
+
+
+class PowerShellScript(ScriptCase):
+    shell = ""
+
+    def command(self, args):
+        return [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                str(self.server / "run_windows.ps1"), *args]
+
+    def mount_args(self, packs, config, data):
+        return ["-Packs", packs, "-Config", config, "-Data", data]
+
+    def down_args(self):
+        return ["-Down"]
+
+    def protect_args(self, args):
+        return [*args, "-ProtectData"]
+
+    def id_options(self, uid=None, gid=None):
+        return [*(["-Uid", uid] if uid is not None else []), *(["-Gid", gid] if gid is not None else [])], {}
+
+    def open_up(self, path):
+        icacls(str(path), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+
+    def exposure(self, path):
+        return readers(path)
+
+    def alias(self, target):
+        link = self.root / "alias"                      # a junction: made without any privilege
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=True)
+        return link
+
+    def tampered(self, outside):
+        secrets = self.dirs["data"] / "secrets"
+        token = secrets / "token"
+        file = "is not a file of its own"
+        cases = {
+            "the secrets directory replaced by a junction to a directory elsewhere":
+                ([("remove", secrets), ("junction", outside, secrets)], file),
+            "the token replaced by a junction to a directory elsewhere":
+                ([("remove", token), ("junction", outside, token)], file),
+            "the token replaced by a directory": ([("remove", token), ("mkdir", token)], file),
+        }
+        probe = self.root / "probe-link"
+        try:
+            os.symlink(outside / "token", probe)
+        except OSError:
+            return cases                            # a link needs the symbolic link privilege, which is not held here
+        probe.unlink()
+        cases["the token replaced by a link to a file elsewhere"] = (
+            [("remove", token), ("link", outside / "token", token)], file)
+        cases["the secrets directory replaced by a link to a directory elsewhere"] = (
+            [("remove", secrets), ("link", outside, secrets)], file)
+        return cases
+
+    def protect_baseline(self):
+        """data/ yours alone, whatever it inherited or was given before (explicit entries of the test's readers too)."""
+        self.me = current_sid()
+        icacls(str(self.dirs["data"]), "/inheritance:r", "/remove:g", f"*{EVERYONE}", f"*{USERS}", f"*{AUTHENTICATED}",
+               f"*{OWNER_RIGHTS}", "/grant:r", f"*{self.me}:(OI)(CI)F", f"*{SYSTEM}:(OI)(CI)F", f"*{ADMINISTRATORS}:(OI)(CI)F")
+        self.assertEqual(readers(self.dirs["data"]), {self.me, SYSTEM, ADMINISTRATORS})
+
+    def fix(self, *explicit: str) -> str:
+        """The one command the script prints: the spec'd icacls line, plus /remove:g for readers with explicit entries."""
+        removals = (" /remove:g " + " ".join(f'"*{sid}"' for sid in explicit)) if explicit else ""
+        return (f'icacls "{self.dirs["data"]}" /inheritance:r{removals} /grant:r "*{self.me}:(OI)(CI)F" '
+                f'"*{SYSTEM}:(OI)(CI)F" "*{ADMINISTRATORS}:(OI)(CI)F"')
+
+    def shared_data(self) -> Path:
+        """data/ in a directory that lets Everyone read what it holds: data/ inherits that entry, as a folder made in an
+        open place does (the case seen on Docker Desktop)."""
+        shared = self.root / "shared"
+        shared.mkdir()
+        icacls(str(shared), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        self.dirs["data"] = shared / "data"
+        self.dirs["data"].mkdir()
+        return self.dirs["data"]
+
+    @staticmethod
+    def docker_path(path: Path) -> str:
+        full = os.path.realpath(path)         # the final path: links, junctions and 8.3 names resolved
+        return "/" + full[0].lower() + "/" + full[3:].replace("\\", "/")
+
+    def test_it_starts_with_the_directories_as_docker_desktop_shares_them(self):
+        code, out, err, calls = self.run_script(self.start_args())
+        up = self.check_started(code, out, err, calls)
+        for key in ("packs", "config", "data"):
+            self.assertEqual(up["env"][f"SEED_{key.upper()}"], self.docker_path(self.dirs[key]))
+
+    def test_each_mount_is_the_final_path_of_the_directory_that_was_checked(self):
+        """Each mount is handed to compose as the final path of the directory that was checked (links, junctions, 8.3
+        names and the trailing dots and spaces Windows drops all resolved), never as it was given: a directory literally
+        named with a trailing dot, beside the one Windows reads for that name, is never what is mounted. A final path
+        that holds a name ending with a dot or a space, which Windows and Docker Desktop read differently, is refused."""
+        packs, config, data = (self.dirs[k] for k in ("packs", "config", "data"))
+        literal = "\\\\?\\" + str(self.root / "data.")             # only \\?\ reaches it: Windows drops the dot
+        os.mkdir(literal)
+        self.addCleanup(shutil.rmtree, literal, True)
+        icacls(literal, "/grant", f"*{EVERYONE}:(OI)(CI)R")         # were it looked at, the start would stop
+        alias = self.alias(packs)                                       # a junction to packs
+        cases = {"as given": (packs, config, str(data)),
+                 "a trailing dot": (packs, config, str(data) + "."),
+                 "a trailing space": (packs, config, str(data) + " "),
+                 "a dot and a space": (packs, config, str(data) + ". ."),
+                 "forward slashes": (packs, config, str(data).replace("\\", "/")),
+                 "packs through a junction": (alias, config, str(data))}
+        short = short_path(data)
+        if short and short.lower() != str(data).lower():
+            cases["an 8.3 name"] = (packs, config, short)
+        for label, (p, c, d) in cases.items():
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.mount_args(str(p), str(c), d), image="present")
+                self.assertEqual(code, 0, out + err)
+                env = calls[-3]["env"]
+                self.assertEqual([env["SEED_PACKS"], env["SEED_CONFIG"], env["SEED_DATA"]],
+                                 [self.docker_path(x) for x in (packs, config, data)])
+        weird = "\\\\?\\" + str(self.root / "weird.")
+        os.mkdir(weird)
+        os.mkdir(weird + "\\data")
+        self.addCleanup(shutil.rmtree, weird, True)
+        link = self.root / "weird-link"
+        try:
+            os.symlink(weird, link, target_is_directory=True)
+        except OSError:
+            with self.subTest("a link to a name ending with a dot"):
+                self.skipTest("a directory link cannot be made here (it needs the symbolic link privilege)")
+            return
+        for label, args in (("packs through a link to a name ending with a dot", (str(link), str(config), str(data))),
+                            ("data below such a link", (str(packs), str(config), str(link / "data")))):
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.mount_args(*args), image="present")
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("holds a name that ends with a dot or a space", err)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
+
+    def test_a_data_directory_others_can_read_starts_nothing(self):
+        for sid in (USERS, AUTHENTICATED, EVERYONE):                    # an entry of the directory's own
+            with self.subTest(sid=sid):
+                self.protect_baseline()
+                icacls(str(self.dirs["data"]), "/grant", f"*{sid}:(OI)(CI)R")
+                self.refused(sid, self.fix(sid))
+        self.shared_data()                                               # an inherited one: the spec'd line as it is
+        self.refused(EVERYONE, self.fix())
+
+    def refused(self, sid: str, fix: str):
+        before = readers(self.dirs["data"])
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("nothing was started", err)
+        self.assertIn(f"({sid})", err)
+        self.assertIn("\n  " + fix + "\n", err.replace("\r\n", "\n"))   # the one command that fixes it
+        self.assertEqual(calls, [])
+        self.assertEqual(readers(self.dirs["data"]), before)           # and nothing was changed
+
+    def test_protect_data_makes_it_yours_alone_then_starts(self):
+        data = self.shared_data()                                        # Everyone, inherited
+        inside = data / "old-note.txt"
+        inside.write_text("x", encoding="ascii")
+        icacls(str(data), "/grant", f"*{USERS}:(OI)(CI)RX")              # Users, the directory's own
+        self.assertTrue({EVERYONE, USERS} <= readers(inside))
+        code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
+        self.check_started(code, out, err, calls)
+        self.assertIn("made " + str(data) + " yours alone: " + self.fix(USERS), out)
+        self.assertEqual(readers(self.dirs["data"]), {self.me, SYSTEM, ADMINISTRATORS})
+        self.assertFalse(readers(inside) & {EVERYONE, USERS, AUTHENTICATED})   # what it held before follows
+        self.assertFalse(readers(self.dirs["data"] / "secrets" / "token") & {EVERYONE, USERS, AUTHENTICATED})
+
+    def test_a_data_directory_others_can_change_starts_nothing(self):
+        """An entry that lets others write, delete or re-permission what Data holds is refused as a reading one is."""
+        for sid, rights in ((USERS, "(OI)(CI)W"), (AUTHENTICATED, "(OI)(CI)(DC)"), (EVERYONE, "(WDAC)")):
+            with self.subTest(sid=sid, rights=rights):
+                self.protect_baseline()
+                icacls(str(self.dirs["data"]), "/grant", f"*{sid}:{rights}")
+                self.refused(sid, self.fix(sid))
+
+    def test_a_secrets_directory_or_token_others_can_use_is_never_repaired(self):
+        """Data is yours alone, but the secrets directory or the token in it is not (an entry of its own, or its
+        inheritance off). Whatever is there, -ProtectData included, it is refused with the command that deletes the
+        secrets directory, and nothing is changed: fixing the list now would not make the token secret again."""
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir()
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        for path, change, sid in ((secrets, ["/grant", f"*{EVERYONE}:(OI)(CI)R"], EVERYONE),
+                                  (token, ["/grant", f"*{USERS}:W"], USERS),
+                                  (token, ["/inheritance:d", "/grant", f"*{AUTHENTICATED}:M"], AUTHENTICATED)):
+            for protect in (False, True):
+                with self.subTest(path=path.name, change=change, protect=protect):
+                    icacls(str(path), *change)
+                    try:
+                        before = (readers(secrets), readers(token))
+                        args = self.protect_args(self.start_args()) if protect else self.start_args()
+                        code, out, err, calls = self.run_script(args)
+                        self.assertEqual(code, 2, out + err)
+                        self.assertIn(f"{path} lets others read or change it", err)
+                        self.assertIn(f"({sid})", err)
+                        self.assertIn("may be known to them already", err)
+                        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n',
+                                      err.replace("\r\n", "\n"))
+                        self.assertNotIn("icacls", err)                                  # nothing to fix: delete it
+                        self.assertEqual(calls, [])
+                        self.assertEqual((readers(secrets), readers(token)), before)     # nothing was changed
+                        self.assertEqual(token.read_bytes(), TOKEN)
+                    finally:
+                        icacls(str(path), "/reset")
+        token.unlink()
+        for protect in (False, True):
+            with self.subTest(path="secrets, no token", protect=protect):
+                icacls(str(secrets), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+                before = readers(secrets)
+                args = self.protect_args(self.start_args()) if protect else self.start_args()
+                code, out, err, calls = self.run_script(args)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(f"{secrets} lets others read or change it", err)
+                self.assertIn(f"({EVERYONE})", err)
+                self.assertIn("and the token would be made there", err)
+                self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+                self.assertNotIn("icacls", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(readers(secrets), before)
+                icacls(str(secrets), "/reset")
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    def test_protect_data_does_not_repair_an_exposed_secrets_directory(self):
+        """-ProtectData repairs the data directory only: a secrets directory with an entry of its own is refused with
+        the command that deletes it, and the data directory is left as it was."""
+        data = self.shared_data()                                        # Everyone, inherited
+        secrets = data / "secrets"
+        secrets.mkdir()
+        icacls(str(secrets), "/grant", f"*{USERS}:(OI)(CI)M")            # an entry of its own
+        before = (readers(data), readers(secrets))
+        code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(f"{secrets} lets others read or change it", err)
+        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+        self.assertNotIn("icacls", err)
+        self.assertEqual(calls, [])
+        self.assertEqual((readers(data), readers(secrets)), before)
+        self.assertFalse((secrets / "token").exists())
+
+    def test_a_junction_on_the_way_to_the_token_is_refused_before_anything_is_looked_at(self):
+        """A secrets directory that is a junction could send the look at an access list, or -ProtectData's repair,
+        anywhere: it is refused first, and what it leads to is neither read nor changed."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "token").write_bytes(TOKEN)
+        icacls(str(elsewhere), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        before = (readers(elsewhere), readers(elsewhere / "token"))
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(self.dirs["data"] / "secrets"), str(elsewhere)],
+                       capture_output=True, check=True)
+        for args in (self.start_args(), self.protect_args(self.start_args())):
+            with self.subTest(args=args):
+                code, out, err, calls = self.run_script(args)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("is a junction or a link (a reparse point)", err)
+                self.assertEqual(calls, [])
+                self.assertEqual((readers(elsewhere), readers(elsewhere / "token")), before)
+
+    def test_a_junction_as_the_data_directory_is_refused_before_anything_is_looked_at(self):
+        """A data directory that is itself a junction could send the look at an access list, or -ProtectData's repair,
+        anywhere: it is refused with the other reparse points, and what it leads to is neither read nor changed."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        icacls(str(elsewhere), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        before = readers(elsewhere)
+        junction = self.root / "data-junction"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(elsewhere)],
+                       capture_output=True, check=True)
+        args = self.mount_args(str(self.dirs["packs"]), str(self.dirs["config"]), str(junction))
+        for args in (args, self.protect_args(args)):
+            with self.subTest(args=args):
+                code, out, err, calls = self.run_script(args)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("is a junction or a link (a reparse point)", err)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(readers(elsewhere), before)
+
+    def test_a_data_directory_replaced_while_it_is_repaired_is_refused_and_reported(self):
+        """-ProtectData verifies the data directory's volume serial number and file id before and after the icacls
+        call: a directory put in its place meanwhile (here, by an icacls that swaps it before answering) is refused and
+        reported, and nothing is started."""
+        data = self.dirs["data"]
+        icacls(str(data), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        saved = self.root / "data-before"
+        fake = self.state / "icacls.cmd"
+        fake.write_text(f'@echo off\r\nmove /Y "{data}" "{saved}" >nul\r\n'
+                        f'move /Y "{replacement}" "{data}" >nul\r\nexit /b 0\r\n', encoding="ascii")
+        try:
+            code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
+        finally:
+            fake.unlink()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("changed while its access list was being repaired", err)
+        self.assertIn("nothing was started", err)
+        self.assertEqual(calls, [])
+
+    #: the cmdlets a test stands in for, and the module of each
+    CMDLETS = {"Get-Acl": "Microsoft.PowerShell.Security", "Resolve-Path": "Microsoft.PowerShell.Management"}
+
+    def with_stand_in(self, args: list[str], cmdlet: str, path: Path, after: int, action: str) -> list[str]:
+        """The command that runs the script with a stand-in for `cmdlet` (a global function, which comes before a
+        cmdlet of that name): it answers as the cmdlet does, and once it has answered for `path` for the `after`-th
+        time it runs `action`, PowerShell that changes `path` between two steps of the script."""
+        quote = lambda text: "'" + str(text).replace("'", "''") + "'"
+        prelude = ("$global:SeedReads = 0\n"
+                   f"function global:{cmdlet} {{ param([string]$LiteralPath)\n"
+                   f"  $answer = {self.CMDLETS[cmdlet]}\\{cmdlet} -LiteralPath $LiteralPath\n"
+                   f"  if ($LiteralPath -eq {quote(path)}) {{ $global:SeedReads++;"
+                   f" if ($global:SeedReads -eq {after}) {{ {action} }} }}\n"
+                   "  return $answer }\n")
+        words = " ".join(a if re.fullmatch(r"-[A-Za-z]+", a) else quote(a) for a in args)
+        return [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                f"{prelude}& {quote(self.server / 'run_windows.ps1')} {words}\nexit $LASTEXITCODE"]
+
+    def test_protect_data_repairs_only_the_directory_that_was_looked_at(self):
+        """The data directory's identity (volume serial number and file id, of the directory itself: a junction is not
+        followed) is read before anything about it is looked at and must be the one compared with the other mounts;
+        -ProtectData requires it again right before and after the icacls call, and looks at the owner once more right
+        before it. Another directory put in its place once it was compared or once its access list was read, an owner
+        given to someone else meanwhile, and a junction put in its place while it is repaired are each refused and
+        reported, and nothing is started."""
+        data = self.dirs["data"]
+        saved = self.root / "data-saved"
+        quote = lambda text: "'" + str(text).replace("'", "''") + "'"
+        icacls_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
+        swap = (f"[System.IO.Directory]::Move({quote(data)}, {quote(saved)});"
+                f" [void][System.IO.Directory]::CreateDirectory({quote(data)})")
+        owner = f"& {quote(icacls_exe)} {quote(data)} /setowner '*{USERS}' | Out-Null"
+        repair = (f'"{icacls_exe}" "{saved}" /inheritance:r /grant:r "*{self.me}:(OI)(CI)F" "*{SYSTEM}:(OI)(CI)F" '
+                  f'"*{ADMINISTRATORS}:(OI)(CI)F" >nul')
+        junction = (f'@echo off\r\nmove /Y "{data}" "{saved}" >nul\r\nmklink /J "{data}" "{saved}" >nul\r\n'
+                    f'{repair}\r\nexit /b 0\r\n')
+        cases = {        # label -> (a cmdlet's stand-in and what it does, or None; the stand-in icacls, or None; the report)
+            "another directory, once it was compared with the other mounts":
+                (("Resolve-Path", swap), None, "changed after it was compared with the other mounts"),
+            "another directory, once its access list was read": (("Get-Acl", swap), None, "changed after it was looked at"),
+            "another owner, once its access list was read": (("Get-Acl", owner), None, "is owned by"),
+            "a junction to it, while it is repaired": (None, junction, "changed while its access list was being repaired"),
+        }
+        probe = self.root / "probe"
+        probe.mkdir()
+        can_give = not subprocess.run(["icacls", str(probe), "/setowner", f"*{USERS}"], capture_output=True).returncode
+        for label, (stand_in, fake, reported) in cases.items():
+            with self.subTest(label):
+                if stand_in and stand_in[1] == owner and not can_give:
+                    self.skipTest("this account may not give a directory to another owner")
+                icacls(str(data), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+                args = [*self.start_args(), "-ProtectData"]
+                if fake:
+                    (self.state / "icacls.cmd").write_text(fake, encoding="ascii")
+                try:
+                    command = self.with_stand_in(args, stand_in[0], data, 2, stand_in[1]) if stand_in else None
+                    code, out, err, calls = self.run_script(args, command=command)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn(reported, err)
+                    self.assertIn("nothing was started", err)
+                    self.assertEqual(calls, [])
+                finally:
+                    (self.state / "icacls.cmd").unlink(missing_ok=True)
+                    subprocess.run(["icacls", str(data), "/setowner", f"*{self.me}"], capture_output=True)
+                    if saved.exists():
+                        try:
+                            os.rmdir(data)          # what was put in its place: empty, or a junction (not followed)
+                        except OSError:
+                            shutil.rmtree(data)
+                        saved.rename(data)
+                    shutil.rmtree(data / "secrets", ignore_errors=True)       # a token a start that went on left
+                    self.protect_baseline()
+
+    def test_an_owner_other_than_you_system_or_administrators_is_refused(self):
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir()
+        if subprocess.run(["icacls", str(secrets), "/setowner", f"*{USERS}"], capture_output=True).returncode:
+            self.skipTest("this account may not give a directory to another owner")
+        try:
+            code, out, err, calls = self.run_script(self.protect_args(self.start_args()))
+            self.assertEqual(code, 2, out + err)
+            self.assertIn(f"{secrets} is owned by", err)
+            self.assertIn(f"({USERS})", err)
+            self.assertIn("delete the secrets directory", err)
+            self.assertIn(f'Remove-Item -LiteralPath "{secrets}" -Recurse -Force', err)
+            self.assertEqual(calls, [])
+        finally:
+            subprocess.run(["icacls", str(secrets), "/setowner", f"*{self.me}"], capture_output=True)
+
+    def test_inherited_uid_and_gid_are_dropped_and_root_is_refused(self):
+        code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_UID": "0", "SEED_GID": "0"})
+        up = self.check_started(code, out, err, calls)
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("10001", "10001"))   # the image's user, said
+        code, out, err, calls = self.run_script(self.start_args(), image="present",
+                                                extra={"SEED_UID": "99999999999", "SEED_GID": "x"})
+        up = self.check_started(code, out, err, calls, built=False)               # dropped, whatever they hold
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("10001", "10001"))
+        code, out, err, calls = self.run_script([*self.start_args(), "-Uid", "1000", "-Gid", "1001"],
+                                                extra={"SEED_UID": "0"}, image="present")
+        up = self.check_started(code, out, err, calls, built=False)
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("1000", "1001"))
+        for args in (["-Uid", "0"], ["-Gid", "0"], ["-Uid", "x1"], ["-Uid", "007"], ["-Uid", "1000\n"], ["-Gid", "1001\n"]):
+            with self.subTest(args=args):
+                code, _, err, calls = self.run_script([*self.start_args(), *args])
+                self.assertEqual(code, 2)
+                self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)", err)
+                self.assertEqual(calls, [])
+
+    def test_a_control_character_in_a_mount_path_starts_nothing(self):
+        """A mount source that holds a control character (U+0000 to U+001F, or U+007F), as given or in the final path
+        of the directory it names, is refused without showing it: a line break would not survive as one path, and none
+        can be shown as it is. NTFS takes U+007F in a name but none of U+0001 to U+001F, so a junction given as the pack
+        root (which may be one) to a directory named with U+007F is what puts one in the final path alone (a junction to
+        one named with another is tried, and skipped where the volume refuses that name)."""
+        import _winapi
+        packs, data = str(self.dirs["packs"]), str(self.dirs["data"])
+        cases = {f"U+{ord(c):04X} after the data path": (packs, data + c) for c in "\n\r\t\x01\x1b\x1f\x7f"}
+        named = self.root / "de\x7flete"
+        named.mkdir()
+        cases["a data directory named with U+007F"] = (packs, str(named))
+        for c in "\x7f\t\x1b":
+            label = f"a pack root that is a junction to a directory named with U+{ord(c):04X}"
+            target = "\\\\?\\" + str(self.root / f"target{c}")
+            try:
+                os.mkdir(target)
+            except OSError:
+                with self.subTest(label):
+                    self.skipTest("this volume refuses such a name (NTFS refuses U+0001 to U+001F)")
+                continue
+            junction = self.root / f"junction-{ord(c):02x}"
+            _winapi.CreateJunction(target[4:], str(junction))
+            cases[label] = (str(junction), data)
+        for label, (packs_path, data_path) in cases.items():
+            with self.subTest(label):
+                env = {"SEED_PACKS": packs_path, "SEED_CONFIG": str(self.dirs["config"]), "SEED_DATA": data_path}
+                code, out, err, calls = self.run_script([], image="present", extra=env)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("control character", err)
+                self.assertIn("nothing was started", err)
+                self.assertIsNone(re.search(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]", out + err))    # shown as nothing
+                self.assertEqual(calls, [])
+
+    def test_protect_data_does_not_go_with_down(self):
+        code, _, err, calls = self.run_script(["-Down", "-ProtectData"])
+        self.assertEqual(code, 2)
+        self.assertIn("-ProtectData is for starting", err)
+        self.assertEqual(calls, [])
+
+    def test_what_docker_writes_to_stderr_comes_through_as_its_lines_without_blank_ones(self):
+        expected = {"start": ["#1 [internal] load build definition from Dockerfile",
+                              " Container the-seed-seed-server-1  Started"],
+                    "down": [" Container the-seed-seed-server-1  Removed", " Network the-seed_default  Removed"]}
+        for mode, args in (("start", self.start_args()), ("down", self.down_args())):
+            with self.subTest(mode=mode):
+                code, out, err, _ = self.run_script(args)
+                self.assertEqual(code, 0, out + err)
+                lines = err.replace("\r\n", "\n").split("\n")
+                self.assertEqual(lines[-1], "")                        # what follows the last newline
+                self.assertNotIn("", [line.strip() for line in lines[:-1]])
+                for line in expected[mode]:
+                    self.assertIn(line, lines)
+
+
+def powershell_case(shell: str):
+    found = shutil.which(shell) if WINDOWS else None
+    reason = None if found else ("run_windows.ps1 runs on Windows" if not WINDOWS else f"{shell} is not installed here")
+    case = type(f"RunWindows_{shell.split('.')[0]}", (PowerShellScript,), {"shell": shell})
+    return unittest.skip(reason)(case) if reason else case
+
+
+RunWindows_powershell = powershell_case("powershell.exe")      # Windows PowerShell 5.1
+RunWindows_pwsh = powershell_case("pwsh")                      # PowerShell 7, when installed
+
+del ShellScript, PowerShellScript, ScriptCase     # bases only: the cases above run them
+
+
+# --------------------------------------------------------------------------- commands written out for someone to run
+
+REPO = SERVER.parent
+NOT_SOURCES = {"__pycache__", "node_modules", "build"}   # and hidden directories but .github (tool caches, history)
+WRITTEN_COMPOSE = re.compile(r"docker compose\b[^`\n|;&]*")
+
+
+def written_compose_calls(line: str) -> list[str]:
+    """Each docker compose command written out in `line` that names its compose file, up to the end of its code span,
+    of the line or to the next shell operator."""
+    return [m.group(0).strip() for m in WRITTEN_COMPOSE.finditer(line)
+            if re.search(r"\s(-f|--file)\s", m.group(0))]
+
+
+class WrittenCommands(unittest.TestCase):
+
+    def test_every_written_compose_call_names_the_bundles_env_file(self):
+        """The run scripts never let compose read a .env beside compose.yaml; a compose command the docs or the workflow
+        write out for someone to run (to stop the server, to read its logs) names server/compose.env as well."""
+        wanting = []
+        for directory, dirs, files in os.walk(REPO):
+            dirs[:] = sorted(d for d in dirs if d not in NOT_SOURCES and not d.endswith(".egg-info")
+                             and (d == ".github" or not d.startswith(".")))
+            for name in sorted(files):
+                if not name.endswith((".md", ".yml", ".yaml")):
+                    continue
+                path = Path(directory, name)
+                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    wanting += [f"{path.relative_to(REPO).as_posix()}:{number}: {call}" for call in
+                                written_compose_calls(line) if not re.search(r"--env-file\s+\S*compose\.env\b", call)]
+        self.assertEqual(wanting, [])
+
+    def test_what_counts_as_a_written_compose_call(self):
+        self.assertEqual(written_compose_calls("see `docker compose -f server/compose.yaml logs` for more"),
+                         ["docker compose -f server/compose.yaml logs"])
+        self.assertEqual(written_compose_calls("docker compose -f server/compose.yaml logs || true"),
+                         ["docker compose -f server/compose.yaml logs"])
+        self.assertEqual(written_compose_calls("a bare `docker compose down` fails; every docker compose call names it"),
+                         [])
+
+
+# --------------------------------------------------------------------------- what the bundle's own files say
+
+UNPINNED_BUILD = """FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS build
+RUN python -m pip wheel --no-deps --wheel-dir /wheels \\
+        sdk/python/theseed-core server/seed-server \\
+ && python -m pip download --only-binary=:all: --dest /wheels "pyyaml==6.0.4"
+"""
+HASH = re.compile(r"--hash=sha256:[0-9a-f]{64}\Z")
+PINNED = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*==[0-9][A-Za-z0-9.+!-]*\Z")
+
+
+def unpinned_build_inputs(dockerfile: str, read) -> list[str]:
+    """What the image's build would take from outside the build context without a pin: a base image without a digest, a
+    download, a pip call that may reach an index without --require-hashes (install, download), one that builds in an
+    isolated environment fetched from an index (wheel without --no-build-isolation) or resolves dependencies, and a
+    requirements file whose entries are not each one exact version with SHA-256 hashes (PyYAML with one for each
+    platform of the base image). `read(name)` gives a requirements file named in the Dockerfile."""
+    problems = []
+    text = re.sub(r"\\\n", " ", dockerfile)
+    for line in text.splitlines():
+        words = line.split()
+        if words[:1] == ["FROM"] and not re.search(r"@sha256:[0-9a-f]{64}\b", line):
+            problems.append(f"a base image without a digest: {line.strip()}")
+        if words[:1] == ["ADD"] or re.search(r"\b(curl|wget)\b", line):
+            problems.append(f"a download: {line.strip()}")
+        if words[:1] != ["RUN"]:
+            continue
+        for command in re.split(r"&&|;", line):
+            args = command.split()
+            if "pip" not in args:
+                continue
+            verb = args[args.index("pip") + 1]
+            files = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-r", "--requirement")]
+            if verb in ("install", "download") and "--no-index" not in args:
+                if "--require-hashes" not in args or not files or "--no-deps" not in args:
+                    problems.append(f"pip {verb} from an index without --require-hashes, -r and --no-deps")
+                if verb == "install" and any(not a.startswith("-") and args[i - 1] not in ("-r", "--requirement")
+                                             for i, a in enumerate(args) if i > args.index("install")):
+                    problems.append("pip install names a package of an index outside its requirements file")
+            if verb == "download" and any(not a.startswith("-") and args[i - 1] not in ("-r", "--requirement", "--dest",
+                                                                                    "-d")
+                                          for i, a in enumerate(args) if i > args.index("download")):
+                problems.append("pip download names a package outside its requirements file")
+            if verb == "wheel" and not {"--no-deps", "--no-build-isolation"} <= set(args):
+                problems.append("pip wheel without --no-deps and --no-build-isolation (it fetches what it builds with)")
+            for name in files:
+                entries = re.sub(r"\\\n", " ", read(name))
+                for entry in entries.splitlines():
+                    entry = entry.split("#", 1)[0].split()
+                    if not entry:
+                        continue
+                    hashes = [h for h in entry[1:] if HASH.match(h)]
+                    if not PINNED.match(entry[0]) or not hashes or len(hashes) != len(entry) - 1:
+                        problems.append(f"{name}: {entry[0]} is not one version with its SHA-256 hashes")
+                    elif entry[0].lower().startswith("pyyaml==") and len(hashes) < 2:
+                        problems.append(f"{name}: {entry[0]} has no hash for one of the base image's platforms")
+    return problems
+
+
+class BundleFiles(unittest.TestCase):
+    """compose.yaml and the Dockerfile read as the files they are: what the container may hold and use, and how its
+    health is asked."""
+
+    def service(self) -> dict:
+        import yaml
+        return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]["seed-server"]
+
+    def test_the_container_is_bounded(self):
+        """What clients can make the container hold is capped whatever the server's own limits are set to: its memory,
+        with no swap beyond it, and its processes and threads; its file system is read only, it holds no capability and
+        gains no privilege."""
+        service = self.service()
+        for key, expected in (("mem_limit", "512m"), ("memswap_limit", "512m"), ("pids_limit", 256),
+                              ("read_only", True), ("cap_drop", ["ALL"]),
+                              ("security_opt", ["no-new-privileges:true"])):
+            with self.subTest(key):
+                self.assertEqual(service.get(key), expected)
+
+    def test_compose_never_pulls_the_image(self):
+        """The run scripts build the image from this checkout when it is missing: compose never pulls one of that name
+        from a registry instead."""
+        self.assertEqual(self.service().get("pull_policy"), "never")
+
+    def test_everything_the_build_takes_from_outside_is_pinned_by_hash(self):
+        """The base images by digest; from PyPI only what a requirements file pins by version and SHA-256 (pip
+        --require-hashes), PyYAML for both platforms of the base image; the packages built without build isolation (so
+        nothing else is fetched for them) and installed from the wheels alone. The bundle's files say so, and each way
+        of breaking it is caught."""
+        dockerfile = (SERVER / "Dockerfile").read_text(encoding="utf-8")
+
+        def read(name):
+            return (SERVER.parent / name).read_text(encoding="utf-8")
+        self.assertEqual(unpinned_build_inputs(dockerfile, read), [])
+        named = re.findall(r"-r (\S+)", re.sub(r"\\\n", " ", dockerfile))
+        self.assertTrue(named)
+        ignore = (SERVER / "Dockerfile.dockerignore").read_text(encoding="utf-8").splitlines()
+        for name in named:
+            with self.subTest(file=name):
+                self.assertIn("!" + name, ignore)                              # in the build context, by name
+        good = read("server/requirements.txt")
+        one = re.sub(r"\s*\\\n\s*--hash=sha256:[0-9a-f]{64}", "", good, count=1)
+        broken = {
+            "PyYAML from the index, unpinned": (dockerfile.replace("-r server/requirements.txt", '"pyyaml==6.0.4"'), {}),
+            "pip download without --require-hashes": (dockerfile.replace("--require-hashes --no-deps --only-binary",
+                                                                         "--no-deps --only-binary"), {}),
+            "the build backend fetched for an isolated build": (dockerfile.replace(" --no-build-isolation", ""), {}),
+            "setuptools installed without hashes": (dockerfile.replace("install --require-hashes", "install"), {}),
+            "a base image by tag alone": (re.sub(r"@sha256:[0-9a-f]{64}", "", dockerfile, count=1), {}),
+            "a download": (dockerfile + "RUN curl -fsSL https://example.invalid/x | sh\n", {}),
+            "a requirement without a hash": (dockerfile, {"server/requirements.txt": "pyyaml==6.0.4\n"}),
+            "a requirement by a range": (dockerfile, {"server/requirements.txt": good.replace("pyyaml==6.0.4",
+                                                                                                "pyyaml>=6")}),
+            "PyYAML for one platform only": (dockerfile, {"server/requirements.txt": one}),
+            "the build as it was first written": (UNPINNED_BUILD, {}),
+        }
+        for label, (text, files) in broken.items():
+            with self.subTest(label):
+                self.assertNotEqual(text, dockerfile) if not files else self.assertNotEqual(files, {})
+                self.assertTrue(unpinned_build_inputs(text, lambda name: files.get(name) or read(name)), label)
+
+    def test_the_readme_records_the_plain_open_of_the_token_in_its_known_limits(self):
+        """`server/README.md`, 已知限制: the shell launchers read the token with a plain open, so a FIFO swapped in by a
+        process inside the data directory can make them wait."""
+        text = (SERVER / "README.md").read_text(encoding="utf-8")
+        limits = text.split("## 已知限制", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("FIFO", limits)
+        self.assertIn("open", limits)
+        self.assertIn("token", limits)
+
+    def test_the_health_check_asks_the_server_itself_never_a_proxy(self):
+        """The image's health check asks the server's /health on the container's loopback directly: a proxy named by the
+        container's environment (docker passes its client's proxy settings on) is never asked, so it can neither answer
+        for a server that is down or failing nor hide one that is healthy. Run here as the Dockerfile writes it, the
+        port changed to a stand-in's."""
+        import http.server
+        import socket
+        import threading
+        found = re.search(r"^HEALTHCHECK [^\n]*\\\n\s*CMD (\[.*\])$", (SERVER / "Dockerfile").read_text(encoding="utf-8"),
+                          re.M)
+        command = json.loads(found.group(1))
+        self.assertEqual(command[:2], ["python", "-c"])
+        asked = []
+
+        def stand_in(status: int, body: bytes, name: str):
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    asked.append(name)
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return server.server_address[1]
+        with socket.socket() as probe:                      # a port nothing listens on: a server that is down
+            probe.bind(("127.0.0.1", 0))
+            down = probe.getsockname()[1]
+        servers = {"down": (down, 1), "failing": (stand_in(503, b"fail\n", "server"), 1),
+                   "healthy": (stand_in(200, b"ok\n", "server"), 0)}
+        proxies = {"a proxy that says ok": stand_in(200, b"ok\n", "proxy"),
+                   "a proxy that says fail": stand_in(503, b"fail\n", "proxy")}
+        for (server, (port, expected)), variable, (proxy, proxy_port) in itertools.product(
+                servers.items(), (None, "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"), proxies.items()):
+            with self.subTest(server=server, variable=variable, proxy=proxy):
+                env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+                if variable:
+                    env[variable] = f"http://127.0.0.1:{proxy_port}"
+                asked.clear()
+                done = subprocess.run([sys.executable, "-c", command[2].replace("8765", str(port))], env=env,
+                                      capture_output=True, timeout=60)
+                self.assertEqual(done.returncode, expected, done.stderr)
+                self.assertNotIn("proxy", asked)
+
+
+if __name__ == "__main__":
+    unittest.main()

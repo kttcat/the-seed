@@ -1,0 +1,497 @@
+#!/usr/bin/env sh
+# Start the Seed server in Docker Desktop on macOS, or stop it.
+#
+#   server/run_mac.sh [--protect-data] PACKS CONFIG DATA     (or SEED_PACKS, SEED_CONFIG, SEED_DATA; arguments win)
+#   server/run_mac.sh down                                   (stop and remove the container)
+#
+# PACKS is the world-pack root (read only at /packs), CONFIG a directory that may hold server.json (read only at
+# /config), DATA the one writable directory (/data: the token, later the saves). Each is given as an absolute path
+# without a .. component, and all three must already exist: every missing or refused one is listed and nothing is
+# started. A path holding a control character (U+0000 to U+001F, or U+007F), as given or in any component of what it
+# resolves to (links followed), is refused without being shown: a line break there would not survive as one path, and
+# none can be shown as it is. DATA may neither lie inside PACKS or CONFIG nor hold one of them (compared by what each
+# directory and every directory above it is, its device and inode, never by how it is spelled: another mount of the
+# same directory is that directory): through the writable /data the container could change what it may only read. DATA
+# keeps the token, so it must be yours alone: a DATA that its group or others may enter or read (mode & 077), or whose
+# mode ls -ld does not show as private, is refused with the one chmod that fixes it, and --protect-data runs that
+# chmod first (after every check above), on the directory that was looked at: in a subshell whose working directory it
+# is, its device and inode checked, and only while its name still leads to it (a link or another directory put in its
+# place meanwhile is neither changed nor started, and is reported). DATA/secrets must be a directory and its token a
+# regular file, neither a link: anything else there (a link to anywhere, a FIFO, a device, a directory) is refused
+# with the command that deletes DATA/secrets before anything about them is looked at, --protect-data included. On
+# macOS an access control list on DATA, which the mode does not show, is refused as well, and --protect-data removes
+# it (chmod -N) with the same care; one on DATA/secrets or its token is never repaired, --protect-data included: it is
+# refused with the command that deletes DATA/secrets. The image is built from this checkout when it is not there yet
+# (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID when they
+# are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647
+# in ASCII digits without a leading zero, the largest Docker takes; anything else is refused with the port, before
+# anything is looked at). It is published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a
+# leading zero, anything else is refused before anything is looked at); once it is healthy the token's fingerprint is
+# printed with where to read the token itself, and otherwise where its log is, nothing of the token (it may have
+# refused one others could read, which must never be used again). The fingerprint is printed only for a token file
+# that holds the token alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even
+# a line end), so it is always the one the server's log shows; any other file is the script's failure, with nothing of
+# it shown. The token is read once, 257 bytes at most, and the fingerprint is of that one read; it is read from the
+# file itself (the container writes there and may have put anything in its place): DATA/secrets must be a directory
+# and the token a regular file, neither a link, and the read runs in the secrets directory that was looked at, through
+# one open file whose device and inode are those of the token that was looked at, so nothing a link leads to is ever
+# read, hashed or shown. Every docker compose call names the bundle's compose.env as its env file, so a .env beside
+# compose.yaml is never read (it could set the user to root or rename the project). `down` runs docker compose down
+# --remove-orphans: it needs none of the three directories, which may be gone by then.
+set -eu
+unset CDPATH     # every cd below goes where it says: a CDPATH would send a relative one elsewhere and print where it went
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+REPO=$(dirname "$HERE")
+NAME=run_mac.sh
+IMAGE=${SEED_IMAGE:-the-seed/seed-server:0.1.0}
+ENV_FILE="$HERE/compose.env"     # the only env file compose reads: never a .env beside compose.yaml
+USAGE="usage: $NAME [--protect-data] PACKS CONFIG DATA | $NAME down"
+NL='
+'
+
+protect=0
+count=0
+first=
+second=
+third=
+for arg in "$@"; do
+    case $arg in
+        --protect-data) protect=1 ;;
+        -*) printf '%s: unknown option\n%s\n' "$NAME" "$USAGE" >&2; exit 2 ;;
+        *)
+            count=$((count + 1))
+            case $count in
+                1) first=$arg ;;
+                2) second=$arg ;;
+                3) third=$arg ;;
+                *) printf '%s: at most three directories\n%s\n' "$NAME" "$USAGE" >&2; exit 2 ;;
+            esac ;;
+    esac
+done
+
+has_control() {     # has_control TEXT: TEXT holds a control character (U+0000 to U+001F, or U+007F); one tr cannot
+                    # read through counts as one
+    [ "$(printf '%sx' "$1" | LC_ALL=C tr -d '\000-\037\177')" != "$1x" ]
+}
+
+need_docker() {
+    command -v docker >/dev/null 2>&1 || { echo "$NAME: docker is not installed" >&2; exit 2; }
+}
+
+quote() {     # $1 as one shell word: in single quotes, each ' inside written as '\''
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+if [ "$count" -eq 1 ] && [ "$first" = down ]; then
+    if [ "$protect" = 1 ]; then
+        printf '%s: --protect-data is for starting; down only stops\n%s\n' "$NAME" "$USAGE" >&2
+        exit 2
+    fi
+    need_docker
+    # compose reads the whole file, and its three mounts are required variables; down mounts nothing, so any absolute
+    # path satisfies them (the directories may be gone by now), and it publishes nothing, so the port is a placeholder
+    # too (one the environment holds may not be a port at all)
+    status=0
+    SEED_PACKS=/nonexistent/seed-packs SEED_CONFIG=/nonexistent/seed-config SEED_DATA=/nonexistent/seed-data \
+        SEED_PORT=8765 SEED_IMAGE=$IMAGE docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" down \
+        --remove-orphans || status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "$NAME: docker compose down failed (exit code $status)" >&2
+        exit "$status"
+    fi
+    echo "seed-server: stopped and removed (docker compose down)"
+    exit 0
+fi
+
+# The port the server is published on, 127.0.0.1:PORT: 1 to 65535 in ASCII digits without a leading zero, 8765 when
+# SEED_PORT is unset or empty. Anything else is refused before anything is looked at or changed: compose would refuse
+# some only after the data directory was changed, and take others for another port (0 for any free one, 080 for 80).
+port=${SEED_PORT:-8765}
+case $port in
+    *[!0123456789]*|0*|??????*) port_ok=0 ;;
+    *) if [ "$port" -le 65535 ]; then port_ok=1; else port_ok=0; fi ;;
+esac
+if [ "$port_ok" = 0 ]; then
+    if has_control "$port"; then
+        printf '%s: SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero); the value holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F) and is not shown; nothing was started.\n' \
+            "$NAME" >&2
+    else
+        printf '%s: SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero), not '"'"'%s'"'"'; nothing was started.\n' \
+            "$NAME" "$port" >&2
+    fi
+    exit 2
+fi
+
+# The container never runs as root: as SEED_UID:SEED_GID when they are given, otherwise as you, and then you may not be
+# root. Each is 1 to 2147483647 in ASCII digits without a leading zero (0 is root, and Docker takes no larger one),
+# checked here with the port, before anything is looked at or changed: Docker would refuse a larger one only once the
+# data directory had been changed.
+uid=${SEED_UID:-}
+gid=${SEED_GID:-}
+if [ -z "$uid" ] && [ -z "$gid" ] && [ "$(id -u)" = 0 ]; then
+    printf '%s: you are root, and the container never runs as root: set SEED_UID and SEED_GID to the user and group it runs as (not 0; the owner of the data directory, who can write there); nothing was started.\n' \
+        "$NAME" >&2
+    exit 2
+fi
+uid=${uid:-$(id -u)}
+gid=${gid:-$(id -g)}
+for pair in "SEED_UID=$uid" "SEED_GID=$gid"; do
+    value=${pair#*=}
+    case $value in
+        ''|*[!0123456789]*|0*|???????????*) id_ok=0 ;;
+        ??????????) if [ "$value" -le 2147483647 ]; then id_ok=1; else id_ok=0; fi ;;
+        *) id_ok=1 ;;
+    esac
+    if [ "$id_ok" = 0 ]; then
+        if has_control "$value"; then
+            printf '%s: %s must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root); the value holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F) and is not shown; nothing was started.\n' \
+                "$NAME" "${pair%%=*}" >&2
+        else
+            printf '%s: %s must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root), not '"'"'%s'"'"'; nothing was started.\n' \
+                "$NAME" "${pair%%=*}" "$value" >&2
+        fi
+        exit 2
+    fi
+done
+
+PACKS=${first:-${SEED_PACKS:-}}
+CONFIG=${second:-${SEED_CONFIG:-}}
+DATA=${third:-${SEED_DATA:-}}
+
+missing=""
+refused=""
+check() {     # check LABEL VALUE VARIABLE
+    if [ -z "$2" ]; then
+        missing="${missing}  $1: not given (argument or $3)
+"
+        return 0
+    fi
+    if has_control "$2"; then      # before anything of the path is shown
+        refused="${refused}  $1: the path holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F)
+"
+        return 0
+    fi
+    case $2 in
+        /*) ;;
+        *)
+            refused="${refused}  $1: $2 is not an absolute path
+"
+            return 0 ;;
+    esac
+    case "$2/" in
+        */../*)
+            refused="${refused}  $1: $2 has a .. component
+"
+            return 0 ;;
+    esac
+    if [ ! -d "$2" ]; then
+        missing="${missing}  $1: $2 is not an existing directory
+"
+    fi
+}
+check packs "$PACKS" SEED_PACKS
+check config "$CONFIG" SEED_CONFIG
+check data "$DATA" SEED_DATA
+if [ -n "$refused" ]; then
+    printf '%s: these mount sources are refused (each must be an absolute path without .. or a control character); nothing was started:\n%s' \
+        "$NAME" "$refused" >&2
+fi
+if [ -n "$missing" ]; then
+    printf '%s: these mount sources are missing; nothing was started:\n%s' "$NAME" "$missing" >&2
+fi
+if [ -n "$refused$missing" ]; then
+    exit 2
+fi
+
+# The physical path of each, with an x after it so that $(...) keeps a line feed at its end rather than dropping
+# it (the newline pwd ends its line with is taken off after the x); what is checked below is every component
+# of what each directory resolves to (links followed): a control character there is refused as in the path given.
+physical() {     # physical DIR
+    cd "$1" && pwd -P && printf x
+}
+SEED_PACKS=$(physical "$PACKS")
+SEED_PACKS=${SEED_PACKS%x}
+SEED_PACKS=${SEED_PACKS%"$NL"}
+SEED_CONFIG=$(physical "$CONFIG")
+SEED_CONFIG=${SEED_CONFIG%x}
+SEED_CONFIG=${SEED_CONFIG%"$NL"}
+SEED_DATA=$(physical "$DATA")
+SEED_DATA=${SEED_DATA%x}
+SEED_DATA=${SEED_DATA%"$NL"}
+for pair in "packs=$SEED_PACKS" "config=$SEED_CONFIG" "data=$SEED_DATA"; do
+    if has_control "${pair#*=}"; then       # nothing is passed on with one in it, nor cut back to a sibling
+        printf '%s: the resolved %s directory holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F), which no mount path may hold; nothing was started.\n' \
+            "$NAME" "${pair%%=*}" >&2
+        exit 2
+    fi
+done
+
+# DATA is the one writable mount: it may neither lie inside a read-only one nor hold one, or the container could change
+# the packs or the configuration through /data. Directories are compared by what they are, never by how they are
+# spelled: the device and inode of each (stat, links followed) and of every directory above it. Another mount of the
+# same directory, or of one above it (a bind mount), is that directory still.
+if stat -L -c '%d:%i' / >/dev/null 2>&1; then
+    identity() { stat -L -c '%d:%i' "$1"; }     # GNU stat
+    itself() { stat -c '%d:%i' "$1"; }          # of what the path names itself: a link there is not followed
+    opened() { stat -c '%d:%i' -; }             # of what standard input is open on
+else
+    identity() { stat -L -f '%d:%i' "$1"; }     # BSD stat (macOS)
+    itself() { stat -f '%d:%i' "$1"; }
+    opened() { stat -f '%d:%i'; }               # no operand: standard input
+fi
+chain() {     # chain DIR: the identity of DIR and of every directory above it, one a line; fails when one cannot be read
+    d=$1
+    while :; do
+        id=$(identity "$d" 2>/dev/null) || return 1
+        case $id in ''|*[!0-9:]*) return 1 ;; esac
+        printf '%s\n' "$id"
+        [ "$d" = / ] && return 0
+        d=$(dirname "$d")
+    done
+}
+for dir in "$SEED_DATA" "$SEED_PACKS" "$SEED_CONFIG"; do
+    if ! chain "$dir" >/dev/null; then
+        printf '%s: what %s is (its device and inode, or those of a directory above it) cannot be read, so it cannot be compared with the other mounts; nothing was started.\n' \
+            "$NAME" "$dir" >&2
+        exit 2
+    fi
+done
+data_chain=$(chain "$SEED_DATA")
+data_id=${data_chain%%"$NL"*}     # the first line: what the data directory itself is
+within() {    # within CHAIN ID: ID is one of the identities of CHAIN (the directory itself or one above it)
+    case "$NL$1$NL" in
+        *"$NL$2$NL"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+overlap=0
+for label in packs config; do
+    if [ "$label" = packs ]; then other=$SEED_PACKS; else other=$SEED_CONFIG; fi
+    other_chain=$(chain "$other")
+    other_id=${other_chain%%"$NL"*}
+    if within "$data_chain" "$other_id" || within "$other_chain" "$data_id"; then
+        printf '%s: the data directory %s and the %s directory %s overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.\n' \
+            "$NAME" "$SEED_DATA" "$label" "$other" >&2
+        overlap=1
+    fi
+done
+if [ "$overlap" = 1 ]; then
+    exit 2
+fi
+
+# DATA keeps the token: neither its group nor others may enter or read it. Only a mode that `ls -ld` shows as private
+# counts as private: a directory's, whose group and other letters are each - but for S and T (set-group-ID and sticky
+# without x), which let no one in. Anything else counts as open to others: an ls that fails or shows nothing, a mode
+# it could not read (d?????????), anything that is not a directory's mode.
+mode() {     # mode DIR: the ten letters of DIR's mode as `ls -ld` shows them, or nothing when it shows none
+    line=$(ls -ld "$1" 2>/dev/null) || return 0
+    line=${line%%"$NL"*}
+    rest=${line#??????????}
+    printf '%s' "${line%"$rest"}"
+}
+open_to_others() {     # open_to_others MODE: MODE is anything but a private directory's
+    case $1 in
+        d???--[-S]--[-T]) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+# macOS lets an access control list give others what the mode does not, and the mode does not show it: `ls -le` lists
+# its entries after the file's own line, read here by the script itself. An entry that allows anything counts (a deny
+# entry lets no one in, as the "everyone deny delete" of a home folder's own folders), and so does a list that cannot
+# be read. Where ls has no -e
+# (not macOS) there is none to read, and the mode says it all.
+if ls -lde / >/dev/null 2>&1; then
+    has_acl() {     # has_acl PATH: an entry of PATH's own access control list allows something, or none can be read
+        entries=$(ls -lde "$1" 2>/dev/null) || return 0
+        case $entries in
+            '') return 0 ;;                             # nothing at all: not judged, so it counts
+            *"$NL"*) entries=${entries#*"$NL"} ;;       # the entries: what follows the file's own line
+            *) return 1 ;;                              # the file's own line alone: no list
+        esac
+        case $entries in
+            *' allow '*) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+else
+    has_acl() {     # has_acl PATH
+        return 1
+    }
+fi
+# The secrets directory and its token are looked at as themselves, before anything else about them: one that is a link
+# (to anywhere), or no directory, no regular file (a FIFO, a device, a directory), is never followed, opened, judged or
+# repaired, --protect-data included: what a link leads to may be anything of this host. It is refused with the command
+# that deletes the secrets directory; the next start makes a new token, yours alone.
+secrets="$SEED_DATA/secrets"
+odd=
+if [ -L "$secrets" ] || { [ -e "$secrets" ] && [ ! -d "$secrets" ]; }; then
+    odd="$secrets is not a directory of its own (it is a link, or no directory at all)"
+elif [ -L "$secrets/token" ] || { [ -e "$secrets/token" ] && [ ! -f "$secrets/token" ]; }; then
+    odd="$secrets/token is not a file of its own (it is a link, a FIFO, a device or a directory)"
+fi
+if [ -n "$odd" ]; then
+    printf '%s: %s: what it leads to or holds is neither looked at nor used; nothing was started.\n' "$NAME" "$odd" >&2
+    printf 'Delete the secrets directory with this command; a new token, yours alone, is made on the next start:\n  rm -rf %s\n' \
+        "$(quote "$secrets")" >&2
+    exit 2
+fi
+# A secrets directory or token that an access control list may open to others is never repaired, --protect-data
+# included: the token there may be known to them already. It is refused with the command that deletes the secrets
+# directory; the next start makes a new token, yours alone.
+for path in "$secrets" "$secrets/token"; do
+    if [ -e "$path" ] && has_acl "$path"; then
+        printf '%s: %s has an access control list that may let others read or change it, so the token may be known to them already; nothing was started.\n' \
+            "$NAME" "$path" >&2
+        printf 'A secrets directory or token that lets others in is never repaired or used again, --protect-data included. Delete the secrets directory with this command; a new token, yours alone, is made on the next start:\n  rm -rf %s\n' \
+            "$(quote "$SEED_DATA/secrets")" >&2
+        exit 2
+    fi
+done
+fix="chmod 700 $(quote "$SEED_DATA")"
+acl=0
+if has_acl "$SEED_DATA"; then
+    acl=1
+    fix="chmod -N $(quote "$SEED_DATA") && $fix"
+fi
+shown=$(mode "$SEED_DATA")
+if [ "$acl" = 1 ] || open_to_others "$shown"; then
+    if [ "$protect" = 0 ]; then
+        if [ "$acl" = 1 ]; then
+            printf '%s: %s has an access control list that may let others in whatever its mode says, and the token is kept there; nothing was started.\n' \
+                "$NAME" "$SEED_DATA" >&2
+        else
+            case $shown in
+                d?????????)
+                    printf '%s: %s can be entered or read by its group or by others (%s), and the token is kept there; nothing was started.\n' \
+                        "$NAME" "$SEED_DATA" "$shown" >&2 ;;
+                *)
+                    printf '%s: the mode of %s cannot be read (ls -ld shows none), so it counts as open to its group and others, and the token is kept there; nothing was started.\n' \
+                        "$NAME" "$SEED_DATA" >&2 ;;
+            esac
+        fi
+        printf 'Make it yours alone with this one command, or run again with --protect-data:\n  %s\n' "$fix" >&2
+        exit 2
+    fi
+    # The change is made to the directory that was looked at, by itself, never by its name again: in a subshell whose
+    # working directory it is (its device and inode those compared with the other mounts), on `.`; and its name must
+    # still lead to it afterwards, since the name is what is mounted.
+    made=$(
+        cd "$SEED_DATA" 2>/dev/null || { echo changed; exit 0; }
+        [ "$(identity . 2>/dev/null)" = "$data_id" ] || { echo changed; exit 0; }
+        if [ "$acl" = 1 ]; then
+            chmod -N . || { echo failed; exit 0; }
+        fi
+        chmod 700 . || { echo failed; exit 0; }
+        if has_acl . || open_to_others "$(mode .)"; then
+            echo open
+            exit 0
+        fi
+        echo made
+    )
+    if [ "$made" = made ] && [ "$(identity "$SEED_DATA" 2>/dev/null)" != "$data_id" ]; then
+        made=changed
+    fi
+    case $made in
+        made) echo "$NAME: made $SEED_DATA yours alone: $fix" ;;
+        changed)
+            echo "$NAME: $SEED_DATA changed while it was being made yours alone (it is not the directory that was looked at); nothing was started" >&2
+            exit 2 ;;
+        open)
+            echo "$NAME: $SEED_DATA is still open to others after $fix; nothing was started" >&2
+            exit 2 ;;
+        *)
+            echo "$NAME: $fix failed; nothing was started" >&2
+            exit 2 ;;
+    esac
+fi
+need_docker
+
+SEED_UID=$uid
+SEED_GID=$gid
+SEED_PORT=$port
+SEED_IMAGE=$IMAGE
+export SEED_PACKS SEED_CONFIG SEED_DATA SEED_UID SEED_GID SEED_PORT SEED_IMAGE
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    docker build -f "$HERE/Dockerfile" -t "$IMAGE" "$REPO"
+fi
+docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" up -d
+container=$(docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" ps -q seed-server)
+status=starting
+tries=0
+while [ "$tries" -lt 90 ]; do
+    status=$(docker inspect --format '{{.State.Health.Status}}' "$container" 2>/dev/null || echo gone)
+    case "$status" in healthy|unhealthy|gone) break ;; esac
+    tries=$((tries + 1))
+    sleep 1
+done
+# The token is read once, from the file itself, and that one read is what is judged and hashed. Once the server is up
+# the container may have put anything in place of the secrets directory or of the token (it writes there): a link may
+# lead to a file of this host, and a FIFO would hold the read forever. So the secrets directory must be a directory and
+# the token a regular file, neither of them a link; the read runs in the secrets directory that was looked at (its
+# device and inode checked), through one open file whose device and inode are those of the token that was looked at,
+# and takes 257 bytes at most, each byte that is no token character read as a dot. Whatever is put in their place
+# meanwhile is never read.
+read_token() {     # read_token DIR: "token:" and what was read of DIR/token, or absent, unreadable, odd or changed
+    seen_dir=$(itself "$1" 2>/dev/null) || { echo changed; return 0; }
+    (
+        cd "$1" 2>/dev/null || { if [ ! -x "$1" ]; then echo unreadable; else echo changed; fi; exit 0; }
+        [ "$(identity . 2>/dev/null)" = "$seen_dir" ] || { echo changed; exit 0; }
+        if [ ! -e token ] && [ ! -L token ]; then echo absent; exit 0; fi
+        if [ -L token ] || [ ! -f token ]; then echo odd; exit 0; fi
+        [ -r token ] || { echo unreadable; exit 0; }
+        seen=$(itself token 2>/dev/null) || { echo changed; exit 0; }
+        exec < token
+        [ "$(opened 2>/dev/null)" = "$seen" ] || { echo changed; exit 0; }
+        printf 'token:'
+        head -c 257 | LC_ALL=C tr -c 'A-Za-z0-9_-' '.'
+    )
+}
+# The token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end
+# (the server refuses anything else). Only such a file's fingerprint is shown, and it is then the one the server's log
+# shows.
+is_token() {     # is_token TEXT: TEXT, as read_token read it (a byte that is no token character as a dot), is a token
+    case $1 in *.*) return 1 ;; esac
+    [ "${#1}" -ge 32 ] && [ "${#1}" -le 256 ]
+}
+token="$secrets/token"
+echo "seed-server: $status, MCP at http://127.0.0.1:$SEED_PORT/mcp"
+if [ "$status" != healthy ]; then
+    # it may have refused its token (one others could read must never be used again): nothing of the token is shown
+    echo "the server did not become healthy; see its log: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
+    exit 1
+fi
+if [ -L "$secrets" ] || { [ -e "$secrets" ] && [ ! -d "$secrets" ]; }; then
+    got=odd-secrets
+elif [ ! -e "$secrets" ]; then
+    got=absent
+else
+    got=$(read_token "$secrets") || got=changed
+fi
+case $got in
+    token:*)
+        got=${got#token:}
+        if ! is_token "$got"; then
+            printf '%s: %s holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
+                "$NAME" "$token" "$NAME" >&2
+            exit 1
+        fi
+        echo "token fingerprint: $(printf '%s' "$got" | shasum -a 256 | cut -c1-8) (the server's log shows the same)"
+        echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'" ;;
+    absent)
+        echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2 ;;
+    unreadable)
+        echo "the token is there but belongs to the container's user; read it as that user or with sudo" >&2 ;;
+    odd-secrets)
+        printf '%s: %s is not a directory of its own (it is a link, or no directory at all), so nothing of it is read or shown: remove it, then stop the server (%s down) and start it again, and it makes a new token\n' \
+            "$NAME" "$secrets" "$NAME" >&2
+        exit 1 ;;
+    odd)
+        printf '%s: %s is not a file of its own (it is a link, a FIFO, a device or a directory), so nothing of it is read or shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
+            "$NAME" "$token" "$NAME" >&2
+        exit 1 ;;
+    *)
+        printf '%s: %s or the token in it changed while the token was read (it is not what was looked at), so nothing of it is read or shown: remove the secrets directory, then stop the server (%s down) and start it again, and it makes a new token\n' \
+            "$NAME" "$secrets" "$NAME" >&2
+        exit 1 ;;
+esac
